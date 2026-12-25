@@ -1346,6 +1346,7 @@ router.post("/:characterId", asyncHandler(async (req, res) => {
   const replyPlan = planReply(intelligence, lastIsUserTurn ? latestUserText : "", sceneDirective, {
     adaptiveRhythm: arms.adaptiveRhythm,
     recentText: recentScriptSample,
+    characterName: character.name,
   });
   genParams.maxTokens = replyPlan.maxTokens;
   genParams.continuationMaxTokens = replyPlan.continuationMaxTokens;

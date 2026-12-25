@@ -2,6 +2,8 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const stimulus = require('../dist/lib/stimulus.js');
 const roleplayInput = require('../dist/lib/roleplayInput.js');
+const { planReply } = require('../dist/lib/providers/replyPolicy.js');
+const { isMatureSceneActive } = require('../dist/lib/providers/matureScene.js');
 
 test('detectStimulus recognizes English and Hinglish physical stimuli', () => {
   assert.equal(stimulus.detectStimulus('*I slap her*', 'Abigail'), 'impact');
@@ -58,6 +60,7 @@ test('buildDirectorTailNote adds stimulus guidance without forcing a stock react
   const touch = roleplayInput.buildDirectorTailNote('*i grab her ass* you look soo good today', undefined, 'Abigail');
   assert.match(touch, /The user just made direct physical contact with the persona\./);
   assert.match(touch, /do not ignore the physical action/i);
+  assert.match(touch, /hand\/grip is still on the persona right now/i);
 
   assert.match(
     roleplayInput.buildDirectorTailNote('I suddenly grab her arm'),
@@ -68,4 +71,32 @@ test('buildDirectorTailNote adds stimulus guidance without forcing a stock react
     /The persona has just felt a sharp temperature change\./
   );
   assert.equal(roleplayInput.buildDirectorTailNote('I want to hug you'), '');
+});
+
+test('clause-scoped negation preserves real physical actions paired with polite phrasing or questions', () => {
+  assert.equal(stimulus.detectStimulus('mom if u dont mind i grab her ass you look soo good today', 'Abigail'), 'touch');
+  assert.equal(stimulus.detectStimulus('i was squeezing her ass', 'Abigail'), 'touch');
+  assert.equal(stimulus.detectStimulus('i squeeze her ass, you like that?', 'Abigail'), 'touch');
+  assert.equal(stimulus.detectStimulus('i slap her ass not too hard', 'Abigail'), 'impact');
+  assert.equal(stimulus.detectStimulus('i pat her ass', 'Abigail'), 'touch');
+  assert.equal(stimulus.detectStimulus('i pat her shoulder', 'Abigail'), 'comfort');
+  assert.equal(stimulus.detectStimulus('i press against her from behind', 'Abigail'), 'touch');
+  assert.equal(stimulus.detectStimulus('i slide my hand up her skirt', 'Abigail'), 'touch');
+
+  const detail = stimulus.detectStimulusDetail('i was squeezing her ass', 'Abigail');
+  assert.equal(detail.kind, 'touch');
+  assert.equal(detail.ongoing, true);
+
+  // Short physical actions stay on the full reply envelope instead of shrinking to 18 words.
+  const squeezePlan = planReply(10, '*i squeeze her ass*', '', { characterName: 'Abigail' });
+  assert.equal(squeezePlan.beat, 'normal');
+  assert.equal(squeezePlan.minWords, 105);
+  const slapPlan = planReply(10, 'hey babe *slap her ass*', '', { characterName: 'Abigail' });
+  assert.equal(slapPlan.beat, 'normal');
+  assert.equal(slapPlan.minWords, 105);
+
+  // Explicit mode enables rich sensory intimacy guidance for direct intimate physical actions.
+  assert.equal(isMatureSceneActive({ explicitMode: true, recentHistory: [{ role: 'user', content: '*i squeeze her ass*' }] }), true);
+  assert.equal(isMatureSceneActive({ explicitMode: true, recentHistory: [{ role: 'user', content: 'hey babe *slap her ass*' }] }), true);
+  assert.equal(isMatureSceneActive({ explicitMode: false, recentHistory: [{ role: 'user', content: '*i squeeze her ass*' }] }), false);
 });

@@ -1,4 +1,5 @@
 import { classifyUserBeat, type UserBeat } from "./turnDirector";
+import { detectStimulus } from "../stimulus";
 import { flagEnabled } from "../roleplayFlags";
 import { LENGTH_MARKER } from "./recencyAnchor";
 
@@ -280,10 +281,13 @@ export function planReply(
   intelligence: number,
   latestUserText: string,
   sceneDirective = "",
-  opts: { adaptiveRhythm?: boolean; recentText?: string } = {}
+  opts: { adaptiveRhythm?: boolean; recentText?: string; characterName?: string } = {}
 ) {
   const p = replyProfile(intelligence);
-  const beat: UserBeat = sceneDirective.trim() ? "normal" : classifyUserBeat(latestUserText);
+  const rawBeat: UserBeat = sceneDirective.trim() ? "normal" : classifyUserBeat(latestUserText);
+  // A direct physical action ("*i squeeze her ass*", "hey babe *slap her ass*")
+  // is a real scene beat, never a bare greeting to shrink to 18 words.
+  const beat: UserBeat = rawBeat === "rapid" && detectStimulus(latestUserText, opts.characterName) ? "normal" : rawBeat;
   const adaptive = opts.adaptiveRhythm ?? adaptiveRhythmEnabled();
   const rapid = beat === "rapid" && adaptive;
   const rapidSize = rapidSizing(intelligence);

@@ -1,4 +1,5 @@
 import { splitRoleplayInput } from "../roleplayInput";
+import { detectStimulus } from "../stimulus";
 
 /**
  * Turn director — deterministic, zero extra model calls.
@@ -619,7 +620,8 @@ export function planTurnSteers(input: TurnDirectorInput): Steer[] {
       // They answered a question with a question: answer it instead of asking another.
       add("direct_question", "The user asked a direct question. Answer it plainly in the first line or two, in character, before anything else; do not deflect or answer with another question.");
     }
-    const beat = classifyUserBeat(input.latestUserText);
+    const rawBeat = classifyUserBeat(input.latestUserText);
+    const beat = rawBeat === "rapid" && detectStimulus(input.latestUserText, input.characterName) ? "normal" : rawBeat;
     if (beat === "rapid" && input.adaptiveRhythm) {
       add("brief_beat", "The user\u2019s turn is brief. If it is light (a greeting, an acknowledgement, banter) a compact reply fits and needs no padding; if it carries feeling, news or a decision, answer it fully.");
     } else if (beat === "weighty") {
