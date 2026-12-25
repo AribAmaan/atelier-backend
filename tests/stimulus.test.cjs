@@ -174,3 +174,41 @@ test('expanded English and Hinglish intimate/sexual physical actions trigger rea
     assert.equal(isMatureSceneActive({ explicitMode: true, recentHistory: [{ role: 'user', content }] }), false, content);
   }
 });
+
+test('scenario-accurate vocal cues distinguish intimate impact, sharp impact, playful impact, and ongoing grip', () => {
+  // Combined grab + slap preserves BOTH intimate_impact AND ongoing grip awareness.
+  const combo = stimulus.detectStimulusDetail('*i grab and slap her ass* hey momm', 'Abigail');
+  assert.equal(combo.kind, 'impact');
+  assert.equal(combo.intimate, true);
+  assert.equal(combo.ongoing, true);
+  assert.equal(combo.scenario, 'intimate_impact');
+
+  const comboNote = roleplayInput.buildDirectorTailNote('*i grab and slap her ass* hey momm', undefined, 'Abigail');
+  assert.match(comboNote, /THIS TURN CALLS FOR A REAL VOCAL \+ PHYSICAL REACTION NOW/);
+  assert.match(comboNote, /"Ohh—!"/);
+  assert.match(comboNote, /"Fuck—"/);
+  assert.match(comboNote, /hand\/grip is still on the persona right now/i);
+
+  // Non-intimate sharp impact gets Ouch/Fuck/Hey cues.
+  const sharp = stimulus.detectStimulusDetail('*I smack him on the arm*', 'Abigail');
+  assert.equal(sharp.scenario, 'sharp_impact');
+  const sharpNote = roleplayInput.buildDirectorTailNote('*I smack him on the arm*', undefined, 'Abigail');
+  assert.match(sharpNote, /"Ouch!"/);
+  assert.match(sharpNote, /"Fuck!"/);
+
+  // Playful tickle gets laugh/yelp cues.
+  const playful = stimulus.detectStimulusDetail('*I tickle her ribs*', 'Abigail');
+  assert.equal(playful.scenario, 'playful_impact');
+  const playfulNote = roleplayInput.buildDirectorTailNote('*I tickle her ribs*', undefined, 'Abigail');
+  assert.match(playfulNote, /sudden laugh, yelp/i);
+
+  // Preposition form ("slap on her ass") triggers impact too.
+  assert.equal(roleplayInput.isPhysicalImpactOnPersona('*I slap on her ass*', 'Abigail'), true);
+  assert.equal(stimulus.detectStimulusDetail('*I slap on her ass*', 'Abigail').scenario, 'intimate_impact');
+
+  // Intimate touch gets scenario-fitting vocal reaction cues.
+  const intimateTouchNote = roleplayInput.buildDirectorTailNote('*i squeeze her ass*', undefined, 'Abigail');
+  assert.match(intimateTouchNote, /THIS TURN CALLS FOR A REAL VOCAL \+ PHYSICAL REACTION NOW/);
+  assert.match(intimateTouchNote, /"Ohh—"/);
+  assert.match(intimateTouchNote, /"Mmm—"/);
+});

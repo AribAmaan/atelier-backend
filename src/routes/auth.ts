@@ -32,6 +32,37 @@ const ALLOWED_AVATAR_TYPES: Record<string, string> = {
 const MAX_AVATAR_BYTES = 5 * 1024 * 1024;
 const avatarUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: MAX_AVATAR_BYTES, files: 1, fields: 10, parts: 12 } });
 
+const USER_PROFILE_SELECT = {
+  id: true,
+  email: true,
+  displayName: true,
+  emailVerified: true,
+  username: true,
+  highlights: true,
+  avatarUrl: true,
+  personaName: true,
+  personaGender: true,
+  personaPronouns: true,
+  personaDetails: true,
+  explicitMode: true,
+  blurExplicitImages: true,
+  defaultModel: true,
+  preferredLanguage: true,
+} as const;
+
+function serializeUserProfile<T extends { personaDetails?: string | null }>(user: T | null) {
+  return user ? { ...user, personaBio: user.personaDetails ?? null } : user;
+}
+
+function isStorageUploadError(err: unknown): boolean {
+  const code = String((err as any)?.Code ?? (err as any)?.name ?? "");
+  const msg = err instanceof Error ? err.message : String(err);
+  return (
+    /InvalidAccessKeyId|SignatureDoesNotMatch|AccessDenied|NoSuchBucket|InvalidToken/i.test(code) ||
+    /InvalidAccessKeyId|B2 storage is not configured|B2_BUCKET_NAME is not set/i.test(msg)
+  );
+}
+
 const MINIMUM_AGE_YEARS = 18;
 const RESET_TOKEN_TTL_MS = 60 * 60 * 1000; // 1 hour
 const VERIFY_TOKEN_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
@@ -363,26 +394,10 @@ router.get("/me", asyncHandler(async (req, res) => {
 
   const user = await prisma.user.findUnique({
     where: { id: userId },
-    select: {
-      id: true,
-      email: true,
-      displayName: true,
-      emailVerified: true,
-      username: true,
-      highlights: true,
-      avatarUrl: true,
-      personaName: true,
-      personaGender: true,
-      personaPronouns: true,
-      personaDetails: true,
-      explicitMode: true,
-      blurExplicitImages: true,
-      defaultModel: true,
-      preferredLanguage: true,
-    },
+    select: USER_PROFILE_SELECT,
   });
   return res.json({
-    user: user ? { ...user, personaBio: (user as any).personaDetails ?? null } : user,
+    user: serializeUserProfile(user),
   });
 }));
 
@@ -458,27 +473,11 @@ router.put("/me", asyncHandler(async (req, res) => {
       ...(defaultModel !== undefined ? { defaultModel } : {}),
       ...(preferredLanguage !== undefined ? { preferredLanguage } : {}),
     },
-    select: {
-      id: true,
-      email: true,
-      displayName: true,
-      emailVerified: true,
-      username: true,
-      highlights: true,
-      avatarUrl: true,
-      personaName: true,
-      personaGender: true,
-      personaPronouns: true,
-      personaDetails: true,
-      explicitMode: true,
-      blurExplicitImages: true,
-      defaultModel: true,
-      preferredLanguage: true,
-    },
+    select: USER_PROFILE_SELECT,
   });
 
   return res.json({
-    user: { ...updated, personaBio: (updated as any).personaDetails ?? null },
+    user: serializeUserProfile(updated),
   });
 }));
 
@@ -513,18 +512,10 @@ router.post("/avatar", requireUser, avatarUpload.single("avatar"), asyncHandler(
   const updated = await prisma.user.update({
     where: { id: userId },
     data: { avatarUrl },
-    select: {
-      id: true,
-      email: true,
-      displayName: true,
-      emailVerified: true,
-      username: true,
-      highlights: true,
-      avatarUrl: true,
-    },
+    select: USER_PROFILE_SELECT,
   });
 
-  return res.json({ user: updated });
+  return res.json({ user: serializeUserProfile(updated) });
 }));
 
 // POST /api/auth/avatar/generate — AI-generate a profile avatar for the
@@ -557,23 +548,18 @@ router.post("/avatar/generate", asyncHandler(async (req, res) => {
     const updated = await prisma.user.update({
       where: { id: userId },
       data: { avatarUrl },
-      select: {
-        id: true,
-        email: true,
-        displayName: true,
-        emailVerified: true,
-        username: true,
-        highlights: true,
-        avatarUrl: true,
-      },
+      select: USER_PROFILE_SELECT,
     });
     console.log(`[avatar] user avatar generated via ${result.provider}`);
-    return res.json({ user: updated, imageGeneration: { provider: result.provider, isFallback: result.provider === "dicebear-fallback" } });
+    return res.json({ user: serializeUserProfile(updated), imageGeneration: { provider: result.provider, isFallback: result.provider === "dicebear-fallback" } });
   } catch (err) {
     console.error("User avatar generation failed", err);
     if ((err as any)?.status === 503 && (err as any)?.expose) {
       res.set("Retry-After", "5");
       return res.status(503).json({ error: (err as Error).message });
+    }
+    if (isStorageUploadError(err)) {
+      return res.status(502).json({ error: "Image was generated, but image storage rejected the upload. Check B2 storage credentials." });
     }
     return res.status(502).json({ error: "Avatar generation failed. Try again, or upload an image instead." });
   }

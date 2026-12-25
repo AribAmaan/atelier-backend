@@ -1115,3 +1115,26 @@ test('normal Choco Hazelnut turns enforce the word floor and multi-paragraph quo
   });
   assert.ok(steers.some(s => s.id === 'wall_of_text'), `expected wall_of_text in ${steers.map(s => s.id)}`);
 });
+
+// ---------------------------------------------------------------------------
+// 27. PUT /memory preserves long summaries up to 8000 chars (no 4000 truncation)
+// ---------------------------------------------------------------------------
+test('PUT /memory preserves summaries up to 8000 characters without truncating at 4000', async () => {
+  const store = createMemoryStore({
+    conversations: [{ id: 'conv1', title: 'Long story', createdAt: t(1), updatedAt: t(2) }],
+  });
+  const harness = await openChatHarness({ store });
+  try {
+    const longSummary = 'Story beat. '.repeat(500).trim(); // ~6000 chars (> 4000, < 8000)
+    assert.ok(longSummary.length > 5000 && longSummary.length < 8000);
+    const res = await harness.request('/chat/char/memory', {
+      method: 'PUT',
+      body: { conversationId: 'conv1', memorySummary: longSummary },
+    });
+    assert.equal(res.status, 200);
+    assert.equal(res.json.memorySummary, longSummary);
+    assert.equal(store.conversations[0].memorySummary, longSummary);
+  } finally {
+    await harness.close();
+  }
+});

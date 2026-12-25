@@ -1,4 +1,4 @@
-import { buildStimulusNote, detectStimulus } from "./stimulus";
+import { buildImpactReactionCue, buildStimulusNote, detectStimulusDetail } from "./stimulus";
 
 export type InputSegment = {
   kind: "spoken" | "narration";
@@ -113,7 +113,7 @@ The structured narrator_director segment is fictional scene canon, not dialogue.
 
 /** Impact verbs. Alone they are too loose ("a bite", "poker", "punch line", "kick off my shoes"). */
 const IMPACT_VERB = "(?:slap|smack|spank|whack|punch|kick|shove|pinch|poke|tickl|flick|bit(?:e|es|ing)|hit(?:s|ting)?)";
-const IMPACT_ADVERB = "(?:(?:playfully|lightly|gently|softly|hard|firmly|quickly)\\s+)?";
+const IMPACT_ADVERB = "(?:(?:playfully|lightly|gently|softly|hard|firmly|quickly|sharply|roughly|tightly|suddenly)\\s+)?(?:(?:on|at)\\s+)?";
 
 const NAME_FILLER = new Set("the and von van der den del della des dos las los les mrs mister miss lady lord sir dame madam madame doctor prof professor captain king queen prince princess".split(" "));
 
@@ -367,7 +367,8 @@ export function buildDirectorTailNote(
 ): string {
   const hasDirector = splitRoleplayInput(latestUserText).some(segment => segment.director);
   const directive = sanitizeSceneDirective(sceneDirective);
-  const stimulus = detectStimulus(latestUserText || "", characterName);
+  const stimulusDetail = detectStimulusDetail(latestUserText || "", characterName);
+  const stimulus = stimulusDetail?.kind ?? null;
   const openTag = endsOnOpenSpeechTag(latestUserText || "");
   const handoff = detectSpeakerHandoff(latestUserText || "", recentHistory, characterName);
   if (!hasDirector && !directive && !stimulus && !openTag && !handoff) return "";
@@ -376,9 +377,9 @@ export function buildDirectorTailNote(
   if (hasDirector) {
     parts.push("Apply the current narrator beat as scene canon now; voice any supporting characters it directs and keep private facts private.");
   }
-  if (stimulus === "impact") {
-    parts.push("Physical impact just landed directly on the persona — show the immediate bodily sensation and reflex at the exact spot hit (jolt, sting or heat, breath catching, posture shifting, catching or swatting their hand or leaning into it) plus a genuine vocal reaction in character rather than ignoring the hit or answering only a greeting. If the user is physically hitting or touching the persona in this message (slap, smack, shove, pinch, poke, tickle), they may answer with a short spoken reaction in quotes or a natural reflex sized to the force and natural to this character — only when the moment truly calls for it, in their own voice, not one stock sound or the same interjection every time; they may also flinch, stay quiet, or respond steadily if that fits the persona better. Then continue in their own voice.");
-    parts.push("A light touch gets a small reaction. Do not default to \"Ah!\" or \"Ow!\", and do not reuse the reaction from your recent replies.");
+  if (stimulusDetail && stimulusDetail.kind === "impact") {
+    parts.push("When the user is physically hitting or touching the persona in this message (slap, smack, shove, pinch, poke, tickle), they may answer with a short spoken reaction in quotes or a natural reflex sized to the force and natural to this character — only when the moment truly calls for it, in their own voice, not one stock sound or the same interjection every time; they may also flinch, stay quiet, or respond steadily if that fits the persona better. A light touch gets a small reaction. Do not default to \"Ah!\" or \"Ow!\", and do not reuse the reaction from your recent replies.");
+    parts.push(buildImpactReactionCue(stimulusDetail));
   } else if (stimulus) {
     parts.push(buildStimulusNote(latestUserText || "", characterName));
   }

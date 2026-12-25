@@ -264,12 +264,12 @@ export function buildLengthReminder(
 ): string {
   const adaptive = opts.adaptive ?? adaptiveRhythmEnabled();
   if (adaptive && opts.brief) {
-    return `${LENGTH_MARKER} (apply silently): keep this brief turn short and natural — roughly ${minWords}–${maxWords} words, aiming for about ${targetWords}; a light greeting or acknowledgement is a line or two, never padded. Finish your last sentence before ${maxWords}.`;
+    return `${LENGTH_MARKER} (apply silently): keep this brief turn short and natural — roughly ${minWords}–${maxWords} words, aiming for about ${targetWords}; a light greeting or acknowledgement is a line or two, never padded. Use third-person *action* beats and "quoted" dialogue. Finish your last sentence before ${maxWords}.`;
   }
   if (adaptive) {
-    return `${LENGTH_MARKER} (apply silently): write ${minWords}–${maxWords} words, aiming for about ${targetWords} across 2–3 well-paced paragraphs separated by blank lines; put actions in *asterisks* and spoken lines in "quotes". Do not stop short of ${minWords} words on a real scene turn; finish your last sentence before ${maxWords}.`;
+    return `${LENGTH_MARKER} (apply silently): write ${minWords}–${maxWords} words, aiming for about ${targetWords} across 2–3 distinct paragraphs separated by blank lines; put third-person actions in *asterisks* (she/he/they, never I/my outside quotes) and spoken lines in "quotes". Fully play out the reaction, physical sensation, and spoken follow-through. Do not stop short of ${minWords} words; finish your last sentence before ${maxWords}.`;
   }
-  return `${LENGTH_MARKER} (apply silently): write ${minWords}–${maxWords} words, aiming for about ${targetWords} across 2–3 natural paragraphs separated by blank lines; put actions in *asterisks* and spoken lines in "quotes", even if the user's message is a greeting or one line. Do not stop short of ${minWords}; finish your last sentence before ${maxWords}.`;
+  return `${LENGTH_MARKER} (apply silently): write ${minWords}–${maxWords} words, aiming for about ${targetWords} across 2–3 distinct paragraphs separated by blank lines; put third-person actions in *asterisks* (she/he/they, never I/my outside quotes) and spoken lines in "quotes", even if the user's message is a greeting or one line. Do not stop short of ${minWords}; finish your last sentence before ${maxWords}.`;
 }
 
 /**

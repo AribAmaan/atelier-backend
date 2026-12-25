@@ -32,7 +32,12 @@ function loadTts(options = {}) {
   };
   const groqMock = {
     TTS_VOICES: ['autumn', 'diana', 'hannah', 'austin', 'daniel', 'troy'],
-    getGroqKeys: () => (process.env.GROQ_API_KEY ? [{ key: process.env.GROQ_API_KEY, slot: 1 }] : []),
+    getGroqKeys: () => {
+      const keys = [];
+      if (process.env.GROQ_API_KEY) keys.push({ key: process.env.GROQ_API_KEY, slot: 1 });
+      if (process.env.GROQ_API_KEY_2) keys.push({ key: process.env.GROQ_API_KEY_2, slot: 2 });
+      return keys;
+    },
     splitForSpeech: text => state.splitImpl(text),
     concatWavBuffers: buffers => Buffer.concat(buffers),
     synthesizeGroqSpeech: async (...args) => {
@@ -444,6 +449,41 @@ test('synthesis falls back across providers and reports distinct unavailable, fa
           assert.equal(state.groqCalls.length, 0);
           assert.equal(state.mediaCalls.length, 0);
         });
+      } finally {
+        cleanup();
+      }
+    }
+
+    // Multiple Groq keys: key #1 rate-limited -> fails over to key #2 before leaving Groq.
+    {
+      const { tts, state, cleanup } = loadTts({
+        groqImpl: async (text, voice, apiKey) => {
+          if (apiKey === 'groq-key-1') throw new Error('Groq 429 rate limited');
+          return Buffer.from(`groq:${apiKey}:${voice}:${text}`);
+        },
+      });
+      try {
+        await withEnv(
+          {
+            GROQ_API_KEY: 'groq-key-1',
+            GROQ_API_KEY_2: 'groq-key-2',
+            ELEVENLABS_API_KEY: 'eleven-key',
+            OPENAI_API_KEY: undefined,
+            TTS_PROVIDER: undefined,
+          },
+          async () => {
+            const res = await tts.synthesizeCharacterSpeech({
+              text: 'Hello second key',
+              characterId: 'char-1',
+              characterName: 'Mira',
+              legacyVoice: 'hannah',
+            });
+            assert.equal(res.provider, 'groq');
+            assert.equal(res.audio.toString(), 'groq:groq-key-2:hannah:Hello second key');
+            assert.equal(state.groqCalls.length, 2);
+            assert.equal(state.mediaCalls.length, 0);
+          }
+        );
       } finally {
         cleanup();
       }

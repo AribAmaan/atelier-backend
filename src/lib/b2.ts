@@ -29,9 +29,9 @@ export function getClient(): S3Client {
     throw clientError;
   }
 
-  const keyId = process.env.B2_KEY_ID;
-  const appKey = process.env.B2_APPLICATION_KEY;
-  const rawEndpoint = process.env.B2_ENDPOINT;
+  const keyId = process.env.B2_KEY_ID?.trim();
+  const appKey = process.env.B2_APPLICATION_KEY?.trim();
+  const rawEndpoint = process.env.B2_ENDPOINT?.trim();
 
   if (!keyId || !appKey || !rawEndpoint) {
     const err = new Error(
@@ -42,7 +42,7 @@ export function getClient(): S3Client {
     throw err;
   }
 
-  const endpoint = rawEndpoint.replace(/^https?:\/\//, "");
+  const endpoint = rawEndpoint.replace(/^https?:\/\//, "").replace(/\/+$/, "");
   const region = endpoint.split(".")[1] || "us-east-005";
 
   client = new S3Client({
@@ -58,7 +58,7 @@ export function getClient(): S3Client {
 }
 
 export function getBucketName(): string {
-  const bucket = process.env.B2_BUCKET_NAME;
+  const bucket = process.env.B2_BUCKET_NAME?.trim();
   if (!bucket) throw new Error("B2_BUCKET_NAME is not set.");
   return bucket;
 }

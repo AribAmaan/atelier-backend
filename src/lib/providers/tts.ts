@@ -268,16 +268,25 @@ async function synthesizeOpenAISpeech(text: string, voice: CatalogVoice, apiKey:
 }
 
 async function synthesizeGroqSpeechChunks(text: string, voice: CatalogVoice, timeoutMs: number) {
-  const apiKey = getGroqKeys()[0]?.key;
-  if (!apiKey) throw new Error("Groq API key is not configured.");
+  const keys = getGroqKeys();
+  if (keys.length === 0) throw new Error("Groq API key is not configured.");
   const groqVoice = (TTS_VOICES as readonly string[]).includes(voice.providerVoiceId)
     ? (voice.providerVoiceId as TtsVoice)
     : "hannah";
-  const buffers: Buffer[] = [];
-  for (const chunk of splitForSpeech(text)) {
-    buffers.push(await synthesizeGroqSpeech(chunk, groqVoice, apiKey, timeoutMs));
+  const chunks = splitForSpeech(text);
+  let lastErr: unknown;
+  for (const { key } of keys) {
+    try {
+      const buffers: Buffer[] = [];
+      for (const chunk of chunks) {
+        buffers.push(await synthesizeGroqSpeech(chunk, groqVoice, key, timeoutMs));
+      }
+      return { audio: concatWavBuffers(buffers), contentType: "audio/wav" };
+    } catch (err) {
+      lastErr = err;
+    }
   }
-  return { audio: concatWavBuffers(buffers), contentType: "audio/wav" };
+  throw lastErr ?? new Error("Groq speech synthesis failed.");
 }
 
 export type SpeechSynthesisInput = {

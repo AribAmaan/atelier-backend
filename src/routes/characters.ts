@@ -94,24 +94,38 @@ function cleanPrompt(value: unknown, fallback = "") {
 }
 
 function parseExamples(value: unknown): string {
-  if (typeof value !== "string") return "[]";
-  const trimmed = value.trim();
-  if (!trimmed) return "[]";
-  try {
-    const parsed = JSON.parse(trimmed);
-    if (!Array.isArray(parsed)) return "[]";
-    const sanitized = parsed.slice(0, 10).map((turn: any) => ({
-      user: typeof turn?.user === "string" ? turn.user.slice(0, 500) : "",
-      character: typeof turn?.character === "string" ? turn.character.slice(0, 500) : "",
-    })).filter((turn: any) => turn.user || turn.character);
-    while (JSON.stringify(sanitized).length > 8000) sanitized.pop();
-    return JSON.stringify(sanitized);
-  } catch {
+  let parsed: unknown;
+  if (Array.isArray(value)) {
+    parsed = value;
+  } else if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!trimmed) return "[]";
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      return "[]";
+    }
+  } else {
     return "[]";
   }
+  if (!Array.isArray(parsed)) return "[]";
+  const sanitized = parsed.slice(0, 10).map((turn: any) => ({
+    user: typeof turn?.user === "string" ? turn.user.slice(0, 500) : "",
+    character: typeof turn?.character === "string" ? turn.character.slice(0, 500) : "",
+  })).filter((turn: any) => turn.user || turn.character);
+  while (JSON.stringify(sanitized).length > 8000) sanitized.pop();
+  return JSON.stringify(sanitized);
 }
 
 function parseTags(value: unknown): string {
+  if (Array.isArray(value)) {
+    const sanitized = value
+      .filter((t: unknown): t is string => typeof t === "string")
+      .map((t) => t.trim().slice(0, 30))
+      .filter(Boolean)
+      .slice(0, 10);
+    return JSON.stringify(sanitized);
+  }
   if (typeof value !== "string") return "[]";
   const trimmed = value.trim();
   if (!trimmed) return "[]";
@@ -579,8 +593,8 @@ router.put("/:id", asyncHandler(async (req, res) => {
     : "";
   const avatarPrompt = cleanPrompt(body.avatarPrompt, existing.avatarPrompt ?? "");
   const scenePromptTemplate = cleanPrompt(body.scenePromptTemplate, existing.scenePromptTemplate ?? "");
-  const examples = typeof body.examples === "string" ? parseExamples(body.examples) : existing.examples;
-  const tags = typeof body.tags === "string" ? parseTags(body.tags) : existing.tags;
+  const examples = typeof body.examples === "string" || Array.isArray(body.examples) ? parseExamples(body.examples) : existing.examples;
+  const tags = typeof body.tags === "string" || Array.isArray(body.tags) ? parseTags(body.tags) : existing.tags;
   let voiceId: string | null = existing.voiceId ?? null;
   if (body.voiceId !== undefined) {
     const parsedVoice = parseVoiceIdInput(body.voiceId);

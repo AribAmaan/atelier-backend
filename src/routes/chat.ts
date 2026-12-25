@@ -1368,7 +1368,12 @@ router.post("/:characterId", asyncHandler(async (req, res) => {
   const inputTurnGuard = buildAwarenessTurnGuard(relevant) +
     (lastIsUserTurn ? buildRoleplayTurnGuard(directorInput, sceneDirective) : buildRoleplayTurnGuard("", sceneDirective)) +
     formatTurnSteers(turnSteers);
-  const directorTailNote = buildDirectorTailNote(directorInput, sceneDirective, character.name, priorForHandoff);
+  const rawDirectorTailNote = buildDirectorTailNote(directorInput, sceneDirective, character.name, priorForHandoff);
+  // Keep length, paragraph breaks, and 3rd-person POV active right at the final
+  // system message when a director/stimulus note is present on a full-length turn.
+  const directorTailNote = rawDirectorTailNote && anchorMode === "tail" && replyPlan.beat !== "rapid"
+    ? `${rawDirectorTailNote} Format & length: write ${replyPlan.minWords}–${replyPlan.maxWords} words (aim ~${replyPlan.targetWords}) across 2–3 distinct paragraphs separated by blank lines, using third-person *action* narration (she/he/they, never I/my outside quotes) and "quoted" dialogue — fully play out the reaction, physical sensation, and spoken follow-through instead of stopping early.`
+    : rawDirectorTailNote;
   if (compactHazelnut) {
     const query = buildRecallQuery(relevant, sceneDirective);
     const terms = recallTerms(query);
@@ -2636,7 +2641,7 @@ router.put("/:characterId/memory", asyncHandler(async (req, res) => {
       if (typeof body.memorySummary !== "string") {
         return res.status(400).json({ error: "memorySummary must be a string." });
       }
-      memorySummary = body.memorySummary.trim().slice(0, 4000);
+      memorySummary = body.memorySummary.trim().slice(0, 8000);
     } else if (!pinsProvided) {
       return res.status(400).json({ error: "memorySummary must be a string." });
     }
