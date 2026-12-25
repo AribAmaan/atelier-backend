@@ -22,7 +22,7 @@ import { buildReplyGuidance, replyProfile, clampReplyToWordCeiling, scriptTokenM
 import { streamCompleteReply } from "./completeReply";
 import { dropRepeatedSentences } from "./replyRepeat";
 import { ROLEPLAY_CRAFT_RULES, craftDepthLine } from "./roleplayCraft";
-import { stripSpeakerLabel, stripStockCloser, closeDanglingAsterisks, restoreActionMarkup } from "./replyPolish";
+import { stripSpeakerLabel, stripStockCloser, closeDanglingAsterisks, restoreActionMarkup, cleanQuoteSpacing } from "./replyPolish";
 import { hazelnutContextEnabled } from "../hazelnutContext";
 import { formatRoleplayInput, ROLEPLAY_INPUT_RULES, ROLEPLAY_MEMORY_RULES } from "../roleplayInput";
 
@@ -232,6 +232,8 @@ export function cleanAssistantResponse(text: string, intelligence = 5, recentAss
   // Form-only polish: a trailing assistant-style hand-back ("What would you
   // like to do next?") is dropped when a real reply remains.
   cleaned = stripStockCloser(cleaned);
+  // Fix stray spaces emitted inside quotes around punctuation ("Oh, " -> "Oh,").
+  cleaned = cleanQuoteSpacing(cleaned);
   // If the model dropped the *action* format for the whole reply, restore it (form only).
   cleaned = restoreActionMarkup(cleaned);
 

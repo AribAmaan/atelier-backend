@@ -89,18 +89,76 @@ export function replyProfile(intelligence: number) {
   };
 }
 
+/**
+ * True when `prefix` stops right after an interrupted dialogue quote ending in
+ * a dash (`"I ain't mad, but — "` or `"Now you — " She tilts her head.`) with
+ * no closing continuation quote yet in the same paragraph. Stopping at the
+ * short narration beat inside a split quote leaves a broken mid-sentence
+ * cutoff when the word ceiling drops the continuation.
+ */
+export function endsAfterInterruptedDialogue(prefix: string): boolean {
+  if (!prefix) return false;
+  const lastNl = prefix.lastIndexOf("\n");
+  const para = lastNl >= 0 ? prefix.slice(lastNl + 1) : prefix;
+  if (!para.includes('"') && !para.includes("\u201d")) return false;
+
+  // Walk balanced quotes in this paragraph to find the last closed quote.
+  let inStraight = false;
+  let lastClose = -1;
+  for (let i = 0; i < para.length; i++) {
+    const ch = para[i];
+    if (ch === "\\") { i++; continue; }
+    if (ch === '"') {
+      if (inStraight) {
+        inStraight = false;
+        lastClose = i;
+      } else {
+        inStraight = true;
+      }
+    } else if (ch === "\u201d") {
+      lastClose = i;
+    }
+  }
+  if (lastClose < 0) return false;
+
+  // Only treat as an interrupted-dialogue beat if the trailing narration after
+  // the closing quote is a beat inside the same paragraph (not a long standalone
+  // passage) and the quote itself ended on an interruption dash.
+  const tailAfterQuote = para.slice(lastClose + 1);
+  if (tailAfterQuote.length > 260) return false;
+  const beforeClose = para.slice(0, lastClose).replace(/[\s*]+$/g, "");
+  return /(?:—|–|--|\s-)$/.test(beforeClose);
+}
+
 /** Sentence boundaries shared by streaming and final word-cap reconciliation. */
 export function replySentenceEnds(text: string, final = false): number[] {
   const ends: number[] = [];
   const pattern = /[.!?。！？।॥]+["'”’)*_\]]*(?=\s|$)/gu;
   for (const match of text.matchAll(pattern)) {
-    const end = (match.index ?? 0) + match[0].length;
+    let end = (match.index ?? 0) + match[0].length;
     // A punctuation-only chunk may still be followed by a quote, a decimal
     // digit, or another part of the same word. Wait for the next separator.
     if (!final && end === text.length) continue;
-    const prefix = text.slice(0, end);
+    let prefix = text.slice(0, end);
     if (/\b(?:Mr|Mrs|Ms|Dr|Prof|Sr|Jr|St)\.$/i.test(prefix) || /\b[A-Z]\.$/.test(prefix)) continue;
-    if (!formatClosers(prefix)) ends.push(end);
+
+    // Some models emit a stray space between terminal punctuation and a closing
+    // quote (e.g. `"Shoot, babe. "`). If the only open delimiter is that exact
+    // closing quote right after horizontal whitespace, consume it as part of
+    // this sentence boundary so the sentence is still recognized cleanly.
+    let closers = formatClosers(prefix);
+    if (closers === '"' || closers === "\u201d") {
+      const rest = text.slice(end);
+      const spacedClose = rest.match(/^[ \t]+(["\u201d])[)*_\]]*(?=\s|$)/);
+      if (spacedClose && spacedClose[1] === closers) {
+        end += spacedClose[0].length;
+        if (!final && end === text.length) continue;
+        prefix = text.slice(0, end);
+        closers = formatClosers(prefix);
+      }
+    }
+
+    if (!closers && !endsAfterInterruptedDialogue(prefix)) ends.push(end);
   }
   return ends;
 }
@@ -154,7 +212,7 @@ export function clampReplyToWordCeiling(text: string, maxWords: number, minWords
   // Last resort for one extremely long unpunctuated sentence: stay inside
   // the hard ceiling and close any open formatting without fabricating a fake
   // full stop mid-sentence.
-  const clipped = prefix.replace(/[\s,;:—-]+$/g, "").trim();
+  const clipped = prefix.replace(/[\s,;:—–-]+$/g, "").trim();
   const closed = formatClosers(clipped);
   return clipped + closed;
 }

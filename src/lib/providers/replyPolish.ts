@@ -111,10 +111,61 @@ export function closeDanglingAsterisks(text: string): string {
   return repairOnce(once) === once ? once : text;
 }
 
+/**
+ * Fixes stray horizontal whitespace that some BPE models emit right inside
+ * quotation marks around punctuation (e.g. `"Oh, "` -> `"Oh,"`, `"Shoot. "` ->
+ * `"Shoot."`, `" — fixing"` -> `"— fixing"`). Form only; words and newlines
+ * are never changed.
+ */
+export function cleanQuoteSpacing(text: string): string {
+  if (!text || (!text.includes('"') && !text.includes("\u201c") && !text.includes("\u201d"))) return text;
+  let out = "";
+  let inStraight = false;
+  let inCurly = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === "\\" && i + 1 < text.length) {
+      out += ch + text[i + 1];
+      i++;
+      continue;
+    }
+    if (ch === '"') {
+      if (inStraight) {
+        out = out.replace(/([,.!?…;:—–-])[ \t]+$/, "$1");
+        inStraight = false;
+      } else {
+        const prev = out.length > 0 ? out[out.length - 1] : "";
+        if (!prev || /[\s(\[{*—–-]/.test(prev)) inStraight = true;
+      }
+      out += ch;
+      continue;
+    }
+    if (ch === "\u201c") {
+      inCurly = true;
+      out += ch;
+      continue;
+    }
+    if (ch === "\u201d") {
+      out = out.replace(/([,.!?…;:—–-])[ \t]+$/, "$1");
+      inCurly = false;
+      out += ch;
+      continue;
+    }
+    if ((ch === "—" || ch === "–") && (inStraight || inCurly)) {
+      if (/(?:["\u201c])[ \t]+$/.test(out)) {
+        out = out.replace(/[ \t]+$/, "");
+      }
+    }
+    out += ch;
+  }
+  return out;
+}
+
 export function polishReply(text: string, characterName = ""): string {
   if (!text) return text;
   let out = stripSpeakerLabel(text, characterName);
   out = stripStockCloser(out);
+  out = cleanQuoteSpacing(out);
   return closeDanglingAsterisks(restoreActionMarkup(out)).trim();
 }
 

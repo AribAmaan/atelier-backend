@@ -1,4 +1,4 @@
-import { replyProfile, replySentenceEnds } from "./replyPolicy";
+import { endsAfterInterruptedDialogue, replyProfile, replySentenceEnds } from "./replyPolicy";
 import { STOCK_CLOSERS, stripStockCloser, closeDanglingAsterisks } from "./replyPolish";
 
 /**
@@ -1100,6 +1100,48 @@ function normalizeStageWs(raw: string): string {
   return raw.replace(/[ \t]{2,}/g, " ").replace(/\n{3,}/g, "\n\n");
 }
 
+const QUOTE_CLOSE_PUNCT = /[,.!?…;:—–-]$/;
+const QUOTE_OPEN_PREV = /[\s(\[{*—–-]$/;
+
+type QuoteState = { inStraight: boolean; inCurly: boolean; escaped: boolean };
+
+function shouldDropPendingWsForQuote(ch: string, pendingWs: string, prevText: string, state: QuoteState): boolean {
+  if (!pendingWs || !/^[ \t]+$/.test(pendingWs) || !prevText) return false;
+  if (state.escaped) return false;
+  if ((ch === '"' && state.inStraight) || ch === "\u201d") {
+    return QUOTE_CLOSE_PUNCT.test(prevText);
+  }
+  if ((ch === "—" || ch === "–") && (state.inStraight || state.inCurly)) {
+    const last = prevText[prevText.length - 1];
+    return last === '"' || last === "\u201c";
+  }
+  return false;
+}
+
+function advanceQuoteState(state: QuoteState, ch: string, prevChar: string) {
+  if (state.escaped) {
+    state.escaped = false;
+    return;
+  }
+  if (ch === "\\") {
+    state.escaped = true;
+    return;
+  }
+  if (ch === '"') {
+    if (state.inStraight) {
+      state.inStraight = false;
+    } else if (!prevChar || QUOTE_OPEN_PREV.test(prevChar)) {
+      state.inStraight = true;
+    }
+    return;
+  }
+  if (ch === "\u201c") {
+    state.inCurly = true;
+  } else if (ch === "\u201d") {
+    state.inCurly = false;
+  }
+}
+
 class FinalStage {
   private emitted = "";
   private pendingWs = "";
@@ -1112,6 +1154,8 @@ class FinalStage {
   private wordCount = 0;
   private truncated = false;
   private readonly holdStart: number;
+  private quoteState: QuoteState = { inStraight: false, inCurly: false, escaped: false };
+  private holdQuoteState: QuoteState = { inStraight: false, inCurly: false, escaped: false };
 
   constructor(
     private readonly maxWords: number,
@@ -1130,11 +1174,20 @@ class FinalStage {
           this.holdPendingWs += ch;
           continue;
         }
+        const holdPrev = this.holdBuf || this.emitted;
         if (this.holdPendingWs) {
-          this.holdBuf += normalizeStageWs(this.holdPendingWs);
-          this.holdPendingWs = "";
+          if (shouldDropPendingWsForQuote(ch, this.holdPendingWs, holdPrev, this.holdQuoteState)) {
+            this.holdPendingWs = "";
+          } else {
+            const normWs = normalizeStageWs(this.holdPendingWs);
+            this.holdBuf += normWs;
+            if (normWs) this.holdQuoteState.escaped = false;
+            this.holdPendingWs = "";
+          }
         }
+        const prevCh = this.holdBuf ? this.holdBuf[this.holdBuf.length - 1] : (this.emitted ? this.emitted[this.emitted.length - 1] : "");
         this.holdBuf += ch;
+        advanceQuoteState(this.holdQuoteState, ch, prevCh);
         this.drainHold();
         continue;
       }
@@ -1144,6 +1197,14 @@ class FinalStage {
         this.inWord = false;
         continue;
       }
+
+      // Drop stray horizontal spaces emitted inside quotes around punctuation
+      // (e.g. `"Oh, "` -> `"Oh,"`, `" — fixing"` -> `"— fixing"`).
+      if (this.pendingWs && shouldDropPendingWsForQuote(ch, this.pendingWs, this.emitted, this.quoteState)) {
+        this.pendingWs = "";
+        this.inWord = true;
+      }
+
       if (!this.inWord) {
         if (this.maxWords > 0 && this.hasOutput) {
           const atSentenceBoundary = this.pendingWs.length > 0 && endsWithStageSentence(this.emitted);
@@ -1154,8 +1215,13 @@ class FinalStage {
           }
           if (atSentenceBoundary && this.wordCount >= this.holdStart) {
             this.buffering = true;
-            this.holdBuf = normalizeStageWs(this.pendingWs) + ch;
+            this.holdQuoteState = { ...this.quoteState };
+            const normWs = normalizeStageWs(this.pendingWs);
+            this.holdBuf = normWs + ch;
             this.pendingWs = "";
+            const prevCh = normWs ? normWs[normWs.length - 1] : (this.emitted ? this.emitted[this.emitted.length - 1] : "");
+            if (normWs) this.holdQuoteState.escaped = false;
+            advanceQuoteState(this.holdQuoteState, ch, prevCh);
             this.drainHold();
             continue;
           }
@@ -1169,7 +1235,9 @@ class FinalStage {
         this.inWord = true;
       }
       if (this.pendingWs) this.flushWs();
+      const prevCh = this.emitted ? this.emitted[this.emitted.length - 1] : "";
       this.emit(ch);
+      advanceQuoteState(this.quoteState, ch, prevCh);
     }
     this.flushOut();
   }
@@ -1190,7 +1258,12 @@ class FinalStage {
           let bestEnd = 0;
           for (const end of replySentenceEnds(rem, true)) {
             const candidate = rem.slice(0, end);
-            if (this.wordCount + countStageWords(candidate) <= this.maxWords) bestEnd = end;
+            if (
+              this.wordCount + countStageWords(candidate) <= this.maxWords &&
+              !endsAfterInterruptedDialogue(this.emitted + candidate)
+            ) {
+              bestEnd = end;
+            }
           }
           if (bestEnd > 0) {
             const accepted = rem.slice(0, bestEnd).replace(/\s+$/, "");
@@ -1218,13 +1291,14 @@ class FinalStage {
   private drainHold() {
     while (this.holdBuf.length > 0 && !this.truncated) {
       const ends = replySentenceEnds(this.holdBuf, false);
-      if (ends.length > 0) {
-        const piece = this.holdBuf.slice(0, ends[0]);
+      const safeEnd = ends.find(end => !endsAfterInterruptedDialogue(this.emitted + this.holdBuf.slice(0, end)));
+      if (safeEnd !== undefined) {
+        const piece = this.holdBuf.slice(0, safeEnd);
         const words = countStageWords(piece);
         if (this.wordCount + words <= this.maxWords) {
           this.emit(piece);
           this.wordCount += words;
-          this.holdBuf = this.holdBuf.slice(ends[0]);
+          this.holdBuf = this.holdBuf.slice(safeEnd);
           continue;
         }
         this.truncated = true;
@@ -1247,7 +1321,10 @@ class FinalStage {
     this.pendingWs = "";
     if (!this.hasOutput) return; // no leading whitespace
     const norm = normalizeStageWs(raw);
-    if (norm) this.emit(norm);
+    if (norm) {
+      this.emit(norm);
+      this.quoteState.escaped = false;
+    }
   }
 
   private emit(text: string) {

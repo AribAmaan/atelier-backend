@@ -1,5 +1,5 @@
 import type { GenParams } from "./index";
-import { clampReplyToWordCeiling, replySentenceEnds } from "./replyPolicy";
+import { clampReplyToWordCeiling, endsAfterInterruptedDialogue, replySentenceEnds } from "./replyPolicy";
 import { dropRepeatedSentences } from "./replyRepeat";
 
 type Message = { role: "system" | "user" | "assistant"; content: string };
@@ -131,13 +131,14 @@ class ReplyEmitter {
     const drainHold = () => {
       while (this.holdBuf.length > 0 && !this.truncated) {
         const ends = replySentenceEnds(this.holdBuf, false);
-        if (ends.length > 0) {
-          const piece = this.holdBuf.slice(0, ends[0]);
+        const safeEnd = ends.find(end => !endsAfterInterruptedDialogue(this.emitted + this.holdBuf.slice(0, end)));
+        if (safeEnd !== undefined) {
+          const piece = this.holdBuf.slice(0, safeEnd);
           const words = countWords(piece);
           if (this.wordCount + words <= this.maxWords) {
             append(piece);
             this.wordCount += words;
-            this.holdBuf = this.holdBuf.slice(ends[0]);
+            this.holdBuf = this.holdBuf.slice(safeEnd);
             continue;
           }
           this.truncated = true;
@@ -238,7 +239,12 @@ class ReplyEmitter {
       let bestEnd = 0;
       for (const end of replySentenceEnds(rem, true)) {
         const candidate = rem.slice(0, end);
-        if (this.wordCount + countWords(candidate) <= this.maxWords) bestEnd = end;
+        if (
+          this.wordCount + countWords(candidate) <= this.maxWords &&
+          !endsAfterInterruptedDialogue(this.emitted + candidate)
+        ) {
+          bestEnd = end;
+        }
       }
       if (bestEnd > 0) {
         const accepted = rem.slice(0, bestEnd).replace(/\s+$/, "");
@@ -267,7 +273,12 @@ class ReplyEmitter {
           let bestEnd = 0;
           for (const end of replySentenceEnds(rem, true)) {
             const candidate = rem.slice(0, end);
-            if (this.wordCount + countWords(candidate) <= this.maxWords) bestEnd = end;
+            if (
+              this.wordCount + countWords(candidate) <= this.maxWords &&
+              !endsAfterInterruptedDialogue(this.emitted + candidate)
+            ) {
+              bestEnd = end;
+            }
           }
           if (bestEnd > 0) {
             const accepted = rem.slice(0, bestEnd).replace(/\s+$/, "");

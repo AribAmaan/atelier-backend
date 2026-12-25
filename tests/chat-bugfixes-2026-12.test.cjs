@@ -8,7 +8,9 @@ const { looksLikeRefusal, maxTokensForSummary } = require('../dist/lib/providers
 const { streamCompleteReply } = require('../dist/lib/providers/completeReply');
 const { ReplyStreamCleaner } = require('../dist/lib/providers/streamCleanup');
 const { isRepeatRequest } = require('../dist/lib/providers/replyRepeat');
-const { planReply } = require('../dist/lib/providers/replyPolicy');
+const { planReply, clampReplyToWordCeiling, endsAfterInterruptedDialogue, replySentenceEnds } = require('../dist/lib/providers/replyPolicy');
+const { cleanQuoteSpacing, polishReply } = require('../dist/lib/providers/replyPolish');
+const { planTurnSteers, analyzeReply } = require('../dist/lib/providers/turnDirector');
 const { detectSpeakerHandoff, buildDirectorTailNote } = require('../dist/lib/roleplayInput');
 const { sessionCookieOptions, setSessionCookie } = require('../dist/lib/auth');
 
@@ -942,4 +944,146 @@ test('POST /memory/pins rejects adding a 101st pin instead of creating invisible
   } finally {
     await harness.close();
   }
+});
+
+// ---------------------------------------------------------------------------
+// 23. No dangling mid-dialogue cutoffs ("Now you — " She tilts her head.)
+// ---------------------------------------------------------------------------
+test('word ceiling and streaming emitters never stop right after an interrupted em-dash dialogue beat', async () => {
+  assert.equal(endsAfterInterruptedDialogue('"I ain\'t mad at the show, but — " She snorts.'), true);
+  assert.equal(endsAfterInterruptedDialogue('"Now you — " She tilts her head, studying you.'), true);
+  assert.equal(
+    endsAfterInterruptedDialogue('"Now you — " She tilts her head, studying you. " — tell me what is wrong."'),
+    false
+  );
+  assert.equal(endsAfterInterruptedDialogue('"Shoot, babe. " She sets the mug down.'), false);
+
+  // Spaced closing quotes ("Shoot, babe. ") are still recognized as sentence boundaries.
+  const spaced = '"Shoot, babe. " She sets the mug down.';
+  const spacedEnds = replySentenceEnds(spaced, true);
+  assert.equal(spacedEnds.length, 2);
+  assert.equal(spaced.slice(0, spacedEnds[0]), '"Shoot, babe. "');
+
+  const opening =
+    'She leans in a fraction, forearms resting on the table beside your plate. ' +
+    'Her hand brushes the back of yours, light and steady against the wood. ' +
+    '"That ain\'t nothing at all." ';
+  const interruptedPair =
+    '"Now you — " She tilts her head, studying you. ' +
+    '" — tell me what is actually going through your mind right now before the eggs get cold."';
+  const full = opening + interruptedPair;
+
+  // Ceiling of 42 words falls right between "studying you." (39 words) and the
+  // end of the continuation quote (~55 words): must drop the dangling opener
+  // cleanly and end on "That ain't nothing at all." instead of "studying you."
+  const clamped = clampReplyToWordCeiling(full, 42, 20);
+  assert.equal(clamped, opening.trim());
+  assert.ok(!clamped.includes('Now you'));
+
+  const streamed = [];
+  const res = await streamCompleteReply(
+    async (_m, onToken, _s, p) => {
+      for (const tok of full.match(/\S+\s*/g)) onToken(tok);
+      p?.onFinish?.('stop');
+      return full;
+    },
+    [{ role: 'user', content: 'Tell me.' }],
+    c => streamed.push(c),
+    undefined,
+    { maxWords: 42, minWords: 20 }
+  );
+  assert.equal(streamed.join(''), res.text);
+  assert.equal(res.text, opening.trim());
+
+  const cleanerDeltas = [];
+  const cleaner = new ReplyStreamCleaner({ maxWords: 42, onDelta: c => cleanerDeltas.push(c) });
+  for (const tok of full.match(/\S+\s*/g)) cleaner.push(tok);
+  const cleanedFinal = cleaner.finish();
+  assert.equal(cleanerDeltas.join(''), cleanedFinal);
+  assert.equal(cleanedFinal, opening.trim());
+});
+
+// ---------------------------------------------------------------------------
+// 24. Stray spaces inside closing/opening quotes are cleaned in stream & batch
+// ---------------------------------------------------------------------------
+test('cleanQuoteSpacing and ReplyStreamCleaner strip stray spaces inside quotes around punctuation', () => {
+  const raw = '"Oh, " she says. "Shoot, babe. " She laughs. " — real cute, babe. " "Nothing? "';
+  const expected = '"Oh," she says. "Shoot, babe." She laughs. "— real cute, babe." "Nothing?"';
+  assert.equal(cleanQuoteSpacing(raw), expected);
+  assert.equal(cleanQuoteSpacing(expected), expected);
+
+  // Batch polishReply & streaming ReplyStreamCleaner both clean stray quote spaces.
+  assert.equal(polishReply('*She grins.* "Fine, " "You got me. "'), '*She grins.* "Fine," "You got me."');
+
+  const deltas = [];
+  const cleaner = new ReplyStreamCleaner({ maxWords: 120, onDelta: c => deltas.push(c) });
+  for (const part of [
+    '*She laughs.* ',
+    '"Oh, ',
+    '" she says. ',
+    '"Shoot, babe. ',
+    '" ',
+    '" ',
+    '— real cute. ',
+    '"',
+  ]) {
+    cleaner.push(part);
+  }
+  const final = cleaner.finish();
+  assert.equal(deltas.join(''), final);
+  assert.equal(final, '*She laughs.* "Oh," she says. "Shoot, babe." "— real cute."');
+
+  // Inches like 6' 2" do not confuse quote tracking.
+  assert.equal(cleanQuoteSpacing('He is 6\' 2" tall. "Yeah, " she smiles.'), 'He is 6\' 2" tall. "Yeah," she smiles.');
+});
+
+// ---------------------------------------------------------------------------
+// 25. Turn director catches novel-style unmarked beats, slop tics, pet names & dash stutters
+// ---------------------------------------------------------------------------
+test('turnDirector catches unasterisked third-person beats, repeated gestures, overused pet names, and dash stutters', () => {
+  const turns = [
+    { role: 'user', content: 'hey whats for breakfast' },
+    {
+      role: 'assistant',
+      content:
+        'The table creaks under your weight. Blue eyes flick up, a crooked smile tugging one corner of her mouth.\n\n' +
+        '"I was just — " she says, voice unhurried. " — fixing eggs, babe." She tilts her head, studying you.',
+    },
+    { role: 'user', content: 'can i ask you something' },
+    {
+      role: 'assistant',
+      content:
+        'She studies you for a beat before she schools her expression back into calm. She exhales through her nose.\n\n' +
+        '"Fine," she murmurs, voice unhurried. "And you — " She tilts her head. " — got good eyes, babe."',
+    },
+    { role: 'user', content: 'really like what' },
+    {
+      role: 'assistant',
+      content:
+        'She snorts, a faint smile tugging one corner of her mouth. Her thumb traces slow circles on your hand.\n\n' +
+        '"Nothing?" She leans in, voice unhurried. "You got this — " She gestures. " — us, babe."',
+    },
+    { role: 'user', content: 'tell me more about that right now' },
+  ];
+
+  // Unasterisked novel openings ("The table creaks...", "She studies...", "She snorts...")
+  // are recognized as action openings and unmarked action beats.
+  const shape1 = analyzeReply(turns[1].content, 'Abigail');
+  const shape2 = analyzeReply(turns[3].content, 'Abigail');
+  const shape3 = analyzeReply(turns[5].content, 'Abigail');
+  assert.equal(shape1.opening, 'action');
+  assert.equal(shape2.opening, 'action');
+  assert.equal(shape3.opening, 'action');
+  assert.ok(shape1.unmarkedActions >= 1 && shape2.unmarkedActions >= 1 && shape3.unmarkedActions >= 1);
+
+  const steers = planTurnSteers({ history: turns, latestUserText: 'tell me more about that right now', characterName: 'Abigail' });
+  const ids = steers.map(s => s.id);
+  assert.ok(ids.includes('format_actions'), `expected format_actions in ${ids}`);
+  assert.ok(ids.includes('open_action_run') || ids.includes('structure_run'), `expected action opening steer in ${ids}`);
+  assert.ok(ids.includes('pet_name_run'), `expected pet_name_run in ${ids}`);
+  assert.ok(ids.includes('dash_stutter'), `expected dash_stutter in ${ids}`);
+  const retireText = steers.find(s => s.id === 'retire')?.text ?? '';
+  assert.match(retireText, /tilting head|crooked smile|studying|unhurried/i);
+  const petText = steers.find(s => s.id === 'pet_name_run')?.text ?? '';
+  assert.match(petText, /"babe"/i);
 });

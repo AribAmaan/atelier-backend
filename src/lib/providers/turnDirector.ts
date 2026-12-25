@@ -37,6 +37,10 @@ const STARTER_MIN_REPLIES = 3;
 const OPENER_WINDOW = 3;              // opening beats compared for a repeated object or gesture
 const FILLER_WINDOW = 4;              // replies scanned for a pet filler word ("honestly")
 const FILLER_MIN_TOTAL = 3;
+const PET_NAME_WINDOW = 4;            // replies scanned for an overused endearment ("babe")
+const PET_NAME_MIN_REPLIES = 3;
+const DASH_STUTTER_WINDOW = 3;        // replies scanned for repeated mid-quote "— " splits
+const DASH_STUTTER_MIN_REPLIES = 2;
 const PAST_CLAIM_WINDOW = 2;          // recent replies checked for invented past events
 const CLARIFY_MAX_WORDS = 6;          // a user turn this short that asks "what do you mean" is a clarification
 const CHOPPY_PARAGRAPHS = 6;          // paragraphs at or above this, in each of the last two replies, is a chain of fragments
@@ -97,15 +101,17 @@ const BEAT_VERBS = [
   "lean", "tilt", "tuck", "sip", "glanc", "gaz", "stare", "meet", "hold", "reach", "rest", "cross", "fold", "tap", "drum", "shak",
   "pause", "lift", "rais", "lower", "step", "turn", "walk", "sit", "stand", "press", "brush", "push", "pull", "slid", "wrap", "stir",
   "pour", "rub", "scratch", "bit", "swallow", "squeez", "grab", "pick", "drop", "clos", "open", "cup", "trac", "adjust", "straighten",
-  "settl", "gestur", "point", "wav", "shift", "fidget", "twist", "toy", "pat", "hug", "touch", "tap", "wip", "clear", "lick", "purs",
+  "settl", "gestur", "point", "wav", "shift", "fidget", "twist", "toy", "pat", "hug", "touch", "wip", "clear", "lick", "purs",
   "arch", "narrow", "widen", "roll", "cock", "duck", "hesitat", "swat", "slip", "set", "run", "take", "look", "watch", "back", "move",
+  "snort", "studi", "murmur", "mutter", "whisper", "stiffen", "soften", "loosen", "tighten", "flinch", "jolt", "flick", "swirl",
+  "chew", "school", "freez", "startl", "tens", "relax", "hover", "sway", "feel", "finish", "stay", "wait", "go",
 ];
-const BEAT_IRREGULAR = "ran|sat|stood|took|held|set|bit|slid|shook|met|stole|leant|lit|put";
+const BEAT_IRREGULAR = "ran|sat|stood|took|held|set|bit|slid|shook|met|stole|leant|lit|put|felt|froze|went";
 const BEAT_VERB_RE = `(?:${BEAT_VERBS.map(v => `${v}\\w{0,4}`).join("|")}|${BEAT_IRREGULAR})`;
 // "I stifle a laugh", "She finally meets your eyes", "Aria tilts her head" (first or third person).
 const BEAT_SENTENCE = new RegExp(`^(?:i|she|he|they)\\s+(?:\\w+ly\\s+)?${BEAT_VERB_RE}\\b`, "i");
 // Participle lead-ins: "Smiling without looking up, ..."
-const BEAT_PARTICIPLE = /^(?:smiling|laughing|grinning|nodding|shrugging|sighing|leaning|tilting|glancing|shaking|pausing|turning|stepping|looking|watching|tucking|sipping|folding|crossing)\b/i;
+const BEAT_PARTICIPLE = /^(?:smiling|laughing|grinning|nodding|shrugging|sighing|leaning|tilting|glancing|shaking|pausing|turning|stepping|looking|watching|tucking|sipping|folding|crossing|studying|chewing|swirling)\b/i;
 const BEAT_NEEDS_OBJECT: [RegExp, RegExp][] = [
   // Ambiguous verbs only count when a body part or object follows.
   [/^(?:i|she|he|they)\s+(?:\w+ly\s+)?(?:run|ran|runs)\b/i, /\b(?:thumb|fingers?|hand|hands|nails?)\b/i],
@@ -113,7 +119,16 @@ const BEAT_NEEDS_OBJECT: [RegExp, RegExp][] = [
   [/^(?:i|she|he|they)\s+(?:\w+ly\s+)?(?:look|looks|looked|watch|watches|watched)\b/i, /\b(?:at|up|down|away|over|out|back)\b/i],
   [/^(?:i|she|he|they)\s+(?:\w+ly\s+)?(?:set|sets)\b/i, /\b(?:down|aside)\b/i],
   [/^(?:i|she|he|they)\s+(?:\w+ly\s+)?(?:move|moves|moved|back|backs|backed|point|points|pointed|clear|clears|cleared|close|closes|closed|open|opens|opened)\b/i, /\b(?:my|her|his|their|a|the|your)\b/i],
+  [/^(?:i|she|he|they)\s+(?:\w+ly\s+)?(?:feel|feels|felt)\b/i, /\b(?:the\s+(?:shift|warmth|heat|weight|brush|press|touch|pull)|her|his|their|your)\b/i],
+  [/^(?:i|she|he|they)\s+(?:\w+ly\s+)?(?:finish|finishes|finished)\b/i, /\b(?:chew\w*|eat\w*|drink\w*|sip\w*|pour\w*|wip\w*)\b/i],
+  [/^(?:i|she|he|they)\s+(?:\w+ly\s+)?(?:go|goes|went)\b/i, /\b(?:quiet|still|soft|stiff|pale|red|blank|rigid|slack|limp)\b/i],
+  [/^(?:i|she|he|they)\s+(?:\w+ly\s+)?(?:stay|stays|stayed)\b/i, /\b(?:quiet|still|silent|where|put|close|near|frozen)\b/i],
+  [/^(?:i|she|he|they)\s+(?:\w+ly\s+)?(?:wait|waits|waited)\b/i, /\b(?:a\s+beat|a\s+moment|a\s+second|quietly|silently)\b/i],
 ];
+// Unasterisked novel-prose beats used alongside quoted dialogue ("Her grip tightens.", "The table creaks.").
+const QUOTED_BODY_BEAT = /^(?:her|his|their)\s+(?:(?:\w+\s+)?eyes|gaze|glance|face|expression|features|mouth|lips?|jaw|chin|brow|brows|cheeks?|hands?|fingers?|thumb|palm|arms?|shoulders?|head|chest|breath|voice|tone|grip|touch|thigh|hips?|posture)\b/i;
+const QUOTED_SCENE_BEAT = /^(?:the\s+(?:table|door|chair|floor|bed|air|room|space|silence|words?|slap|touch|sound|mug|cup|glass|fork|plate)|(?:blue|green|brown|hazel|dark|pale|gray|grey|warm|sharp)\s+eyes)\s+\w+/i;
+const QUOTED_TAG_WITH_BEAT = /^(?:she|he|they)\s+(?:says?|said|starts?|started)\s*,\s*(?:voice|setting|picking|leaning|tilting|looking|glancing|smiling|grinning|then\s+|each\s+word|her\s+|his\s+|their\s+)/i;
 
 function stripQuoted(text: string): string {
   // Dialogue is not a beat: drop "straight" and “curly” quoted spans before looking for actions.
@@ -128,13 +143,16 @@ export function sentencesOf(text: string): string[] {
 // Idioms that start like a beat but are speech: "I stand corrected", "I turn out to be", "I rest my case".
 const NOT_A_BEAT = /^(?:i|she|he|they)\s+(?:\w+ly\s+)?(?:stand\s+(?:by|corrected)|turn\s+out|rest\s+my\s+case|hold\s+(?:on|that|no)|set\s+(?:out|about)|take\s+(?:it|that|care|your)|run\s+(?:a|the|my\s+own)\s+(?:shop|business|company|team))\b/i;
 
-function isPlainBeat(sentence: string, names: string[] = []): boolean {
-  let t = sentence.trim().replace(/^[\s"“'‘_(\[]+/u, "");
+function isPlainBeat(sentence: string, names: string[] = [], hasQuotedDialogue = false): boolean {
+  let t = sentence.trim().replace(/^[\s,"“'‘_(\[]+/u, "");
   // "Rhea leans against the doorframe": a named subject reads like "she leans ..."
   const lead = t.match(/^[\p{L}'’-]+/u)?.[0]?.toLowerCase();
   if (lead && names.includes(lead)) t = `she${t.slice(lead.length)}`;
   if (!t || /^["“]/.test(sentence.trim()) || NOT_A_BEAT.test(t)) return false;
   if (BEAT_PARTICIPLE.test(t)) return true;
+  if (hasQuotedDialogue && (QUOTED_BODY_BEAT.test(t) || QUOTED_SCENE_BEAT.test(t) || QUOTED_TAG_WITH_BEAT.test(t))) {
+    return true;
+  }
   if (!BEAT_SENTENCE.test(t)) return false;
   const gated = BEAT_NEEDS_OBJECT.find(([lead]) => lead.test(t));
   return gated ? gated[1].test(t) : true;
@@ -147,7 +165,8 @@ function isPlainBeat(sentence: string, names: string[] = []): boolean {
 export function findPlainActionBeats(text: string, characterName = ""): string[] {
   if (/\*/.test(text)) return [];
   const names = nameTokens(characterName);
-  return sentencesOf(stripQuoted(text)).filter(x => isPlainBeat(x, names));
+  const hasQuoted = /"[^"]*"|“[^”]*”/.test(text);
+  return sentencesOf(stripQuoted(text)).filter(x => isPlainBeat(x, names, hasQuoted));
 }
 
 function nameTokens(characterName: string): string[] {
@@ -157,7 +176,8 @@ function nameTokens(characterName: string): string[] {
 export function analyzeReply(text: string, characterName = ""): Shape {
   const t = text.trim();
   const names = nameTokens(characterName);
-  const isBeat = (sentence: string) => isPlainBeat(sentence, names);
+  const hasQuoted = /"[^"]*"|“[^”]*”/.test(t);
+  const isBeat = (sentence: string) => isPlainBeat(sentence, names, hasQuoted);
   const narration = splitRoleplayInput(t).filter(s => s.kind === "narration").length;
   const plain = narration ? [] : findPlainActionBeats(t, characterName);
   const sentences = narration ? [] : sentencesOf(stripQuoted(t));
@@ -296,16 +316,23 @@ const GESTURE_TICS: { label: string; re: RegExp; min: number }[] = [
   { label: "laugh beat", re: /\b(?:laugh|laughs|laughed|laughing|giggl\w*)\b|\bstifl\w*\s+a\s+(?:laugh|smile)\b/i, min: 2 },
   { label: "shake of the head", re: /\bshak(?:e|es|ing)\s+(?:her|his|their|my)\s+head\b|\bshake\s+of\s+(?:her|his|their|my)\s+head\b/i, min: 2 },
   { label: "a beat longer", re: /\ba\s+beat\s+(?:longer|too\s+long)\b|\b(?:linger\w*|hold\w*)\s+(?:for\s+)?(?:a\s+)?(?:beat|moment)\b/i, min: 2 },
+  { label: "tilting head", re: /\btilt(?:s|ed|ing)?\s+(?:her|his|their|my)\s+head\b|\btilt\s+of\s+(?:her|his|their|my)\s+head\b/i, min: 2 },
+  { label: "crooked smile or lip tug", re: /\b(?:crooked|faint|small|tender)\s+(?:smile|grin)\b|\bcrook\s+of\s+(?:her|his|their|my)\s+(?:lip|mouth)\b|\btug(?:s|ged|ging)?\s+(?:at\s+)?(?:one\s+|the\s+)?corner\s+of\s+(?:her|his|their|my)\s+mouth\b/i, min: 2 },
+  { label: "studying or searching your face", re: /\b(?:studi(?:es|ed)|studying)\s+you\b|\bsearch(?:es|ed|ing)\s+(?:your|their|his|her)\s+face\b/i, min: 2 },
+  { label: "snorting or exhaling through nose", re: /\bsnort(?:s|ed|ing)?\b|\bexhal(?:es?|ed|ing)\s+through\s+(?:her|his|their|my)\s+nose\b/i, min: 2 },
+  { label: "schooling expression", re: /\bschool(?:s|ed|ing)?\s+(?:her|his|their|my)\s+(?:expression|features|face)\b|\bbehind\s+the\s+calm\b/i, min: 2 },
+  { label: "tracing circles", re: /\btrac(?:es?|ed|ing)\s+(?:slow\s+|small\s+|idle\s+)?circles?\b/i, min: 2 },
+  { label: "flicker of something", re: /\bflicker\s+of\s+something\b|\bsomething\s+(?:soften\w*|loosen\w*|unspoken)\b/i, min: 2 },
   { label: "smile", re: /\bsmil(?:e|es|ed|ing)\b/i, min: 3 },
 ];
 
 function gestureTics(recent: string[]): string[] {
   const window = recent.slice(-TIC_WINDOW);
-  return GESTURE_TICS.filter(({ re, min }) => window.length >= min && window.filter(r => re.test(r)).length >= min).map(g => g.label).slice(0, 2);
+  return GESTURE_TICS.filter(({ re, min }) => window.length >= min && window.filter(r => re.test(r)).length >= min).map(g => g.label).slice(0, 3);
 }
 
-// Pet adverbs that quietly become a voice tic ("honestly" three times in four replies).
-const FILLER_WORDS = ["honestly", "actually", "seriously", "literally", "basically", "frankly", "genuinely", "totally"];
+// Pet adverbs/adjectives that quietly become a voice tic ("honestly" / "unhurried" in most replies).
+const FILLER_WORDS = ["honestly", "actually", "seriously", "literally", "basically", "frankly", "genuinely", "totally", "unhurried", "deliberately"];
 
 function fillerTics(recent: string[]): string[] {
   const window = recent.slice(-FILLER_WINDOW);
@@ -315,6 +342,42 @@ function fillerTics(recent: string[]): string[] {
     if (per.reduce((a, b) => a + b, 0) >= FILLER_MIN_TOTAL && per.filter(n => n > 0).length >= 2) out.push(word);
   }
   return out.slice(0, 2);
+}
+
+const STANDALONE_PET_NAMES = ["babe", "sweetheart", "darling", "sugar", "sweetie", "jaanu"];
+const VOCATIVE_PET_NAMES = ["baby", "honey", "dear", "love", "princess", "doll", "angel", "handsome", "gorgeous", "jaan", "bro", "dude", "pal", "kid"];
+
+function petNameTics(recent: string[], skip: Set<string>): string[] {
+  const window = recent.slice(-PET_NAME_WINDOW);
+  if (window.length < PET_NAME_MIN_REPLIES) return [];
+  const counts = new Map<string, number>();
+  for (const reply of window) {
+    const spoken = spokenText(reply).toLowerCase();
+    const seenHere = new Set<string>();
+    for (const word of STANDALONE_PET_NAMES) {
+      if (skip.has(word)) continue;
+      if (new RegExp(`\\b${word}\\b`, "i").test(spoken)) seenHere.add(word);
+    }
+    for (const word of VOCATIVE_PET_NAMES) {
+      if (skip.has(word)) continue;
+      const vocative = new RegExp(`(?:,\\s*["”]?|\\b(?:hey|oh|hi|well|now|yeah|fine|shoot|come\\s+on|listen|look|please)\\s+)${word}\\b|\\b${word}\\s*[,.!?]`, "i");
+      if (vocative.test(spoken)) seenHere.add(word);
+    }
+    for (const w of seenHere) counts.set(w, (counts.get(w) ?? 0) + 1);
+  }
+  return [...counts.entries()]
+    .filter(([, n]) => n >= PET_NAME_MIN_REPLIES)
+    .sort((a, b) => b[1] - a[1])
+    .map(([w]) => w)
+    .slice(0, 2);
+}
+
+/** True when recent replies repeatedly split spoken lines mid-sentence with "— " action beats. */
+function dashStutterRun(recent: string[]): boolean {
+  const window = recent.slice(-DASH_STUTTER_WINDOW);
+  if (window.length < DASH_STUTTER_MIN_REPLIES) return false;
+  const hits = window.filter(r => /(?:—|–|--)\s*["\u201d]/.test(r)).length;
+  return hits >= DASH_STUTTER_MIN_REPLIES;
 }
 
 /** Words that start a sentence in most recent replies ("Means ..."). Contractions and function words never count. */
@@ -514,8 +577,12 @@ export function planTurnSteers(input: TurnDirectorInput): Steer[] {
   }
 
   const skip = new Set(normTokens(input.characterName ?? ""));
-  const retire = [...stockTics(assistant), ...gestureTics(assistant), ...fillerTics(assistant), ...repeatedPhrases(assistant, skip)].slice(0, 5);
+  const retire = [...stockTics(assistant), ...gestureTics(assistant), ...fillerTics(assistant), ...repeatedPhrases(assistant, skip)].slice(0, 7);
   if (retire.length) add("retire", `Retire for now (used too often): ${quoted(retire)}. Use something specific to this moment instead.`);
+
+  const petNames = petNameTics(assistant, skip);
+  if (petNames.length) add("pet_name_run", `Drop the pet name ${quoted(petNames)} for the next few turns; it has appeared in nearly every reply. Speak naturally without tacking an endearment onto every line.`);
+  if (dashStutterRun(assistant)) add("dash_stutter", `Stop splitting spoken sentences mid-line with "— " and action beats. Let a spoken line finish cleanly before adding an action beat, and avoid choppy em-dash stutters.`);
 
   const starters = starterTics(assistant, skip);
   if (starters.length) add("starter_tic", `Stop starting sentences with ${quoted(starters)}; it has opened a sentence in most of the last replies.`);
