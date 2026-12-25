@@ -101,7 +101,7 @@ export const ROLEPLAY_ENGINES: Record<RoleplayEngineId, RoleplayEngineConfig> = 
     recentMessageWindow: 11,
     summarizeTrigger: 18,
     voiceNotes:
-      "Attentive and natural, like someone who is actually listening. Carry the mood forward, notice a relevant detail or hesitation, and make a small persona-consistent choice instead of only agreeing. Vary rhythm and openings naturally; let warmth, humor, or friction show in what the character does as well as says.",
+      "Attentive and natural, like someone actually listening. Carry the mood forward and notice a relevant detail or hesitation. Vary rhythm and openings; let warmth, humor or friction show in what the character does as well as says.",
     temperature: 0.79,
     topP: 0.92,
   },
@@ -121,7 +121,7 @@ export const ROLEPLAY_ENGINES: Record<RoleplayEngineId, RoleplayEngineConfig> = 
     recentMessageWindow: 15,
     summarizeTrigger: 31,
     voiceNotes:
-      "Fully alive, specific, and present in the scene. Let emotion show through choices, pauses, proximity, and the unsaid, not only dialogue; hold subtext, uncertainty, history, desire, and boundaries at once, unexplained. Track relationship shifts and unresolved threads; recall an exact earlier detail only when it matters now. Take an independent, persona-consistent direction when the scene invites one instead of echoing the user. Keep an emotional phase across turns: uncertainty becomes trust, trust becomes confidence, and a comfortable character does not slide back to first-contact blushing without a new cause. Shyness is not a template: a shy character keeps their voice while their choices grow clearer, with humor, affection, or confidence as safety grows.",
+      "Fully alive and specific. Show emotion through choices, pauses, proximity and the unsaid, not only dialogue; hold subtext, uncertainty, history, desire and boundaries at once, unexplained. Track relationship shifts and unresolved threads; recall an earlier detail only when it matters. Take an independent, persona-consistent direction when invited rather than echoing the user. Keep an emotional phase: uncertainty becomes trust, then confidence; comfort does not slide back to first-contact blushing without cause. A shy character keeps their voice while their choices grow clearer, with humor, affection or confidence as safety grows.",
     // Hazelnut's sampling (the higher of the two engines' values).
     temperature: 0.87,
     topP: 0.95,

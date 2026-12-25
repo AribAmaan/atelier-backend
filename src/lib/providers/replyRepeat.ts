@@ -68,6 +68,35 @@ export type RepeatOptions = {
   allowEmpty?: boolean;
 };
 
+const REPEAT_REQUEST_PATTERNS: RegExp[] = [
+  // English explicit repeat / read-back requests (excluding negative forms like "never do that again").
+  /\b(?:say\s+(?:that|it|the\s+last\s+(?:line|part|sentence|thing|bit)|what\s+you\s+(?:just\s+)?said)\s+again|say\s+again)\b/i,
+  /\b(?:repeat\s+(?:that|it|yourself|what\s+you\s+(?:just\s+)?said|your\s+last\s+(?:line|message|reply|sentence|words?)|the\s+last\s+(?:line|part|sentence|thing))|(?:please|can\s+you|could\s+you|would\s+you|will\s+you)\s+repeat\b|^\s*repeat\s*[.!?]*\s*$)/i,
+  /\b(?:what\s+did\s+you\s+(?:just\s+)?say|come\s+again|tell\s+me\s+(?:that\s+)?again|read\s+(?:that|it)\s+(?:back|again)|one\s+more\s+time)\b/i,
+  /\b(?:i\s+)?didn'?t\s+(?:catch|hear)\s+(?:that|you|what\s+you\s+said)\b/i,
+  /^\s*(?:say\s+that\s+again|repeat\s+that|what\s+was\s+that|pardon|excuse\s+me)\s*[.!?]*\s*$/i,
+  // Hinglish repeat requests.
+  /\b(?:dobara|dubara|phir\s+se|fir\s+se|ek\s+baa?r\s+(?:phir|fir|aur)|wapas|vaapas)\s+(?:bol\w*|kah\w*|bata\w*|sunaa?\w*|likh\w*|repeat)\b/i,
+  /\b(?:phir|fir)\s+(?:bolo|bolna|kaho|kahna|batao)\b/i,
+  /\b(?:repeat\s+kar\w*|ek\s+baa?r\s+(?:phir|fir|aur)\s*[.!?]*$|kya\s+(?:kaha|bola|boli|bole)\b)/i,
+  // Hindi (Devanagari) repeat requests.
+  /(?:दोबारा|दुबारा|फिर\s*से|एक\s*बार\s*(?:फिर|और)|वापस)\s*(?:बोल|कह|बता|सुना|लिख|दोहरा)/u,
+  /(?:एक\s*बार\s*(?:फिर|और)|क्या\s*(?:कहा|बोला|बोली|बोले)|रिपीट\s*कर)/u,
+];
+
+const REPEAT_NEGATION = /\b(?:don'?t|do\s+not|never|stop)\s+(?:say|repeat|tell)\b/i;
+
+/**
+ * True when the user's latest turn explicitly asks the character to repeat or
+ * say something again. In that case, cross-reply repeat stripping must stand
+ * down so the requested repetition is not deleted down to leftover fragments.
+ */
+export function isRepeatRequest(userText: string): boolean {
+  const normalized = (userText || "").replace(/[\u2018\u2019]/g, "'").trim();
+  if (!normalized || REPEAT_NEGATION.test(normalized)) return false;
+  return REPEAT_REQUEST_PATTERNS.some((re) => re.test(normalized));
+}
+
 /**
  * Remove sentences that repeat earlier text. `prior` are earlier assistant
  * replies (or the already-visible start of this reply). Sentences shorter than

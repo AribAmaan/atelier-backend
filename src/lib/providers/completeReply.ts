@@ -10,20 +10,15 @@ function countWords(text: string): number {
 }
 
 /**
- * Premium/locked tiers should not collapse to a one-liner just because a
- * provider ignored the prompt. This is intentionally a single bounded
- * same-provider continuation, not a regeneration: it preserves the reply
- * already streamed and asks only for the missing depth.
+ * Kept as a pure text helper for callers/tests that need to append a
+ * continuation without duplicating the opening. The old automatic "depth
+ * top-up" that used this to pad short replies to a word floor has been
+ * removed: short, natural replies stream and finish as they are.
  */
 export function depthContinuationSuffix(previous: string, next: string): string {
   return withoutRepeats(previous, rawDepthContinuationSuffix(previous, next));
 }
 
-/**
- * Models often ignore "do not restart" and re-send the opening of the reply
- * (sometimes with a new tail). Anything the reply already says is discarded so
- * the top-up can only add NEW sentences; if nothing new is left, no suffix.
- */
 function withoutRepeats(previous: string, suffix: string): string {
   if (!suffix.trim()) return "";
   const novel = dropRepeatedSentences(suffix, [previous], { trim: false, allowEmpty: true });
@@ -45,82 +40,314 @@ function rawDepthContinuationSuffix(previous: string, next: string): string {
       && (n === previous.length || /\s/.test(previous[previous.length - n - 1]))) return next.slice(n);
   }
 
-  // Depth continuations are explicitly instructed to begin with NEW text, so
-  // an un-repeated completion can be appended safely with natural spacing.
   const fresh = next.trimStart();
   if (!fresh) return "";
   return `${/\s$/.test(previous) || /^[,.;:!?]/.test(fresh) ? "" : " "}${fresh}`;
 }
 
-/** Same-provider recovery for token cutoffs plus one bounded tier-depth top-up after an abnormally short normal stop. */
+/** Only close paired reply formatting, never rewrite its content. */
+function formatClosers(text: string): string {
+  const stack: string[] = [];
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === "\\") { i++; continue; }
+    if (ch === "*" || ch === '"') {
+      if (stack[stack.length - 1] === ch) stack.pop(); else stack.push(ch);
+    } else if (ch === "“") stack.push("”");
+    else if (ch === "”" && stack[stack.length - 1] === ch) stack.pop();
+  }
+  return stack.reverse().join("");
+}
+
+const SENTENCE_FINISH_GRACE_WORDS = 35;
+
+function endsWithCompleteSentence(text: string): boolean {
+  if (!text) return false;
+  const ends = replySentenceEnds(text, true);
+  return ends.length > 0 && ends[ends.length - 1] === text.length;
+}
+
+/**
+ * Append-only streaming emitter with a sentence-aware word ceiling.
+ *
+ * Every character passed to onToken is also part of `text`; nothing already
+ * visible is ever retracted or rewritten. Words stream immediately until the
+ * reply has emitted a complete sentence past the hold threshold (`maxWords / 2`),
+ * after which subsequent sentences are buffered and emitted whole only if they
+ * finish inside `maxWords`. If a single long sentence started before the
+ * threshold and crosses `maxWords`, it is allowed to finish at its natural
+ * sentence boundary (bounded by a grace cap) instead of being chopped
+ * mid-sentence and given a fake full stop.
+ */
+class ReplyEmitter {
+  private emitted = "";
+  private pendingWs = "";
+  private holdBuf = "";
+  private buffering = false;
+  private started = false;
+  private inWord = false;
+  private wordCount = 0;
+  private readonly holdStart: number;
+  truncated = false;
+  seenRaw = "";
+
+  constructor(
+    private readonly maxWords: number,
+    private readonly onToken: (text: string) => void
+  ) {
+    this.holdStart = maxWords > 0 ? Math.max(0, Math.floor(maxWords * 0.5)) : 0;
+  }
+
+  get text(): string {
+    return this.emitted;
+  }
+
+  push(chunk: string) {
+    if (!chunk) return;
+    this.seenRaw += chunk;
+    if (this.truncated) return;
+
+    if (this.maxWords <= 0) {
+      this.emitted += chunk;
+      this.onToken(chunk);
+      return;
+    }
+
+    let out = "";
+    const append = (text: string) => {
+      if (!text) return;
+      this.emitted += text;
+      out += text;
+    };
+
+    const flushOut = () => {
+      if (out) {
+        const send = out;
+        out = "";
+        this.onToken(send);
+      }
+    };
+
+    const drainHold = () => {
+      while (this.holdBuf.length > 0 && !this.truncated) {
+        const ends = replySentenceEnds(this.holdBuf, false);
+        if (ends.length > 0) {
+          const piece = this.holdBuf.slice(0, ends[0]);
+          const words = countWords(piece);
+          if (this.wordCount + words <= this.maxWords) {
+            append(piece);
+            this.wordCount += words;
+            this.holdBuf = this.holdBuf.slice(ends[0]);
+            continue;
+          }
+          this.truncated = true;
+          this.holdBuf = "";
+          break;
+        }
+        if (this.wordCount + countWords(this.holdBuf) > this.maxWords) {
+          this.truncated = true;
+          this.holdBuf = "";
+          break;
+        }
+        break;
+      }
+    };
+
+    for (let i = 0; i < chunk.length; i++) {
+      if (this.truncated) break;
+      const ch = chunk[i];
+
+      if (this.buffering) {
+        this.holdBuf += ch;
+        drainHold();
+        continue;
+      }
+
+      if (/\s/.test(ch)) {
+        if (!this.started) continue;
+        this.pendingWs += ch;
+        this.inWord = false;
+        continue;
+      }
+      if (!this.started) {
+        this.started = true;
+        this.wordCount = 1;
+        this.inWord = true;
+        append(ch);
+        continue;
+      }
+      if (!this.inWord) {
+        // Check whether the already-emitted text ended on a real sentence
+        // boundary right before this whitespace separator.
+        const atSentenceBoundary = this.pendingWs.length > 0 && endsWithCompleteSentence(this.emitted);
+        if (atSentenceBoundary && this.wordCount >= this.maxWords) {
+          this.truncated = true;
+          this.pendingWs = "";
+          break;
+        }
+        if (atSentenceBoundary && this.wordCount >= this.holdStart) {
+          this.buffering = true;
+          this.holdBuf = this.pendingWs + ch;
+          this.pendingWs = "";
+          drainHold();
+          continue;
+        }
+        if (this.wordCount >= this.maxWords + SENTENCE_FINISH_GRACE_WORDS) {
+          this.truncated = true;
+          this.pendingWs = "";
+          break;
+        }
+        if (this.pendingWs) {
+          append(this.pendingWs);
+          this.pendingWs = "";
+        }
+        this.wordCount++;
+        this.inWord = true;
+        append(ch);
+        continue;
+      }
+      append(ch);
+    }
+    flushOut();
+  }
+
+  /** Trailing whitespace held from the main pass is not part of visible text. */
+  dropPendingWhitespace() {
+    this.pendingWs = "";
+  }
+
+  /**
+   * Flush any buffered in-progress sentence when a provider hits a token limit
+   * (or right after pushing an already-clamped continuation) so cutoff
+   * recovery sees the exact text generated so far and never concatenates a
+   * continuation onto a stale buffered fragment.
+   */
+  flushHeldForContinuation() {
+    this.pendingWs = "";
+    if (!this.buffering || this.truncated || !this.holdBuf) return;
+    const rem = this.holdBuf;
+    this.holdBuf = "";
+    const remWords = countWords(rem);
+    if (this.maxWords <= 0 || this.wordCount + remWords <= this.maxWords) {
+      this.emitted += rem;
+      this.wordCount += remWords;
+      this.onToken(rem);
+      this.buffering = false;
+      this.inWord = rem.length > 0 && !/\s$/.test(rem);
+    } else {
+      let bestEnd = 0;
+      for (const end of replySentenceEnds(rem, true)) {
+        const candidate = rem.slice(0, end);
+        if (this.wordCount + countWords(candidate) <= this.maxWords) bestEnd = end;
+      }
+      if (bestEnd > 0) {
+        const accepted = rem.slice(0, bestEnd).replace(/\s+$/, "");
+        if (accepted) {
+          this.emitted += accepted;
+          this.wordCount += countWords(accepted);
+          this.onToken(accepted);
+        }
+      }
+      this.truncated = true;
+    }
+  }
+
+  finish(): string {
+    this.pendingWs = "";
+    if (this.buffering && !this.truncated && this.holdBuf) {
+      const rem = this.holdBuf.replace(/\s+$/, "");
+      this.holdBuf = "";
+      if (rem) {
+        const remWords = countWords(rem);
+        if (this.wordCount + remWords <= this.maxWords) {
+          this.emitted += rem;
+          this.wordCount += remWords;
+          this.onToken(rem);
+        } else {
+          let bestEnd = 0;
+          for (const end of replySentenceEnds(rem, true)) {
+            const candidate = rem.slice(0, end);
+            if (this.wordCount + countWords(candidate) <= this.maxWords) bestEnd = end;
+          }
+          if (bestEnd > 0) {
+            const accepted = rem.slice(0, bestEnd).replace(/\s+$/, "");
+            if (accepted) {
+              this.emitted += accepted;
+              this.wordCount += countWords(accepted);
+              this.onToken(accepted);
+            }
+          }
+          this.truncated = true;
+        }
+      }
+    }
+    if (this.maxWords > 0 && this.truncated && this.emitted) {
+      const closers = formatClosers(this.emitted);
+      if (closers) {
+        this.emitted += closers;
+        this.onToken(closers);
+      }
+    }
+    return this.emitted;
+  }
+}
+
+/**
+ * Streams a reply and returns the reconciled final text.
+ *
+ * Visible text is published as soon as provider chunks arrive — never held
+ * back for a complete sentence or a word minimum, and never padded with a
+ * second provider call. The returned `text` is exactly the concatenation of
+ * everything passed to `onToken`. The only second call is bounded recovery
+ * when the provider itself reports a token cutoff (`finishReason ===
+ * "length"`) below the hard ceiling; `minWords` is soft guidance for the
+ * prompt/clamp, not a gate.
+ */
 export async function streamCompleteReply(stream: Stream, messages: Message[], onToken: (text: string) => void, signal?: AbortSignal, params?: GenParams) {
   let reason = "unknown";
   const capture = (value: string) => { reason = value; };
   const maxWords = params?.maxWords ?? 0;
   const minWords = params?.minWords ?? 0;
 
-  // Publish complete sentences for every capped tier. Holding the unfinished
-  // sentence prevents the final word ceiling from retracting visible text.
-  // Sentence-sized buffering adds no provider call or token allowance.
-  //
-  // Tiers with a word floor also HOLD the reply until it has reached that
-  // floor (or the provider has finished). A first pass that stops at ~28
-  // words must never reach the screen before the same-provider depth top-up
-  // runs, otherwise the user sees a short reply sit there and then grow.
-  // Held text is published as one block once the final length is known.
-  let streamedVisible = "";
-  let providerVisible = "";
-  const holdForMinimum = maxWords > 0 && minWords > 0;
-  let released = !holdForMinimum;
-  const cappedOnToken = maxWords > 0 ? (chunk: string) => {
-    if (!chunk) return;
-    providerVisible = (providerVisible + chunk).trimStart();
-    let safeEnd = 0;
-    for (const end of replySentenceEnds(providerVisible)) {
-      if (countWords(providerVisible.slice(0, end)) > maxWords) break;
-      safeEnd = end;
-    }
-    if (!released) {
-      if (safeEnd > 0 && countWords(providerVisible.slice(0, safeEnd)) >= minWords) released = true;
-      else return;
-    }
-    if (safeEnd > streamedVisible.length) {
-      const addition = providerVisible.slice(streamedVisible.length, safeEnd);
-      streamedVisible = providerVisible.slice(0, safeEnd);
-      onToken(addition);
-    }
-  } : onToken;
+  const emitter = new ReplyEmitter(maxWords, onToken);
 
-  const completed = await stream(messages, cappedOnToken, signal, { ...params, onFinish: capture });
+  const completed = await stream(messages, emitter.push.bind(emitter), signal, { ...params, onFinish: capture });
   const rawText = maxWords > 0 ? completed.trimStart() : completed;
-  let text = maxWords > 0 ? clampReplyToWordCeiling(rawText, maxWords, minWords) : rawText;
 
-  let continuations = 0;
-
-  // Publish whatever part of `text` the client has not seen yet.
-  const flushDeferred = () => {
-    if (maxWords > 0 && text.startsWith(streamedVisible) && text.length > streamedVisible.length) {
-      onToken(text.slice(streamedVisible.length));
-      streamedVisible = text;
+  // Defensive reconciliation for providers that return text without (or with
+  // only part of) their chunk callbacks: append whatever the client has not
+  // seen yet, never duplicating or retracting what already streamed.
+  if (completed) {
+    if (!emitter.text) {
+      emitter.push(completed);
+    } else if (completed.startsWith(emitter.seenRaw)) {
+      emitter.push(completed.slice(emitter.seenRaw.length));
+    } else if (completed.startsWith(emitter.text) && completed.length > emitter.text.length) {
+      emitter.push(completed.slice(emitter.text.length));
     }
-  };
+  }
+
+  // If a mid-sentence buffer is waiting for punctuation when the provider hit
+  // its token limit, flush it cleanly before computing continuation state so
+  // recovery continues from the real tail instead of leaving a stale fragment
+  // inside holdBuf.
+  if (reason === "length" && !emitter.truncated) {
+    emitter.flushHeldForContinuation();
+  }
+
+  let text = emitter.text;
+  let continuations = 0;
 
   // If the model ignored the prompt and already ran past the tier ceiling,
   // the saved/final reply is capped locally. Do not ask for an additional
   // continuation merely because the provider itself stopped on max_tokens.
-  if (reason === "length" && maxWords > 0 && countWords(rawText) > maxWords) reason = "stop";
+  if (reason === "length" && maxWords > 0 && (emitter.truncated || countWords(rawText) > maxWords)) reason = "stop";
 
-  // A held, below-floor reply that is about to get a same-provider second call
-  // (depth top-up after a normal stop, or recovery after a token cutoff) stays
-  // back so the client only ever sees the finished reply, never a short one
-  // that pauses and then grows.
-  const topUpExpected = reason === "stop" && minWords > 0 && countWords(text) < minWords && text.trim() !== "" && !signal?.aborted;
-  const lengthRecoveryExpected = reason === "length" && text.trim() !== "" && !signal?.aborted && countWords(text) < maxWords;
-  if (!(holdForMinimum && !released && (topUpExpected || lengthRecoveryExpected))) flushDeferred();
-  if (text.trim() && (topUpExpected || lengthRecoveryExpected)) {
-    console.log(`[reply] first pass ${countWords(text)} words (finish=${reason}, floor=${minWords}, ceiling=${maxWords}) -> ${lengthRecoveryExpected ? "cutoff recovery" : "depth top-up"}${holdForMinimum && !released ? ", held until complete" : ""}`);
-  }
+  // Held separator whitespace from the primary pass was never visible; drop
+  // it so a continuation's own leading space is not doubled.
+  emitter.dropPendingWhitespace();
 
+  // Bounded same-provider cutoff recovery only. Never a minimum-length top-up.
   while (reason === "length" && text.trim() && !signal?.aborted && continuations < 2 && (!maxWords || countWords(text) < maxWords)) {
     continuations++;
     const anchor = text.slice(-160);
@@ -132,12 +359,14 @@ export async function streamCompleteReply(stream: Stream, messages: Message[], o
     reason = "unknown";
     try {
       // Buffer recovery so an echoed prefix never appears twice on screen.
-      const next = await stream(recovery, () => {}, signal, {
+      let recoveryChunks = "";
+      const returned = await stream(recovery, (chunk) => { recoveryChunks += chunk; }, signal, {
         ...params, maxTokens: params?.continuationMaxTokens !== undefined
           ? Math.min(1024, Math.max(64, params.continuationMaxTokens))
           : Math.min(1024, Math.max(512, params?.maxTokens ?? 512)), onFinish: capture,
       });
       if (signal?.aborted) break;
+      const next = returned || recoveryChunks;
       const suffix = withoutRepeats(text, continuationSuffix(text, next, anchor));
       if (!suffix) {
         if (reason === "stop" || reason === "length") reason = "length";
@@ -149,10 +378,16 @@ export async function streamCompleteReply(stream: Stream, messages: Message[], o
         if (reason === "stop" || reason === "length") reason = maxWords > 0 && countWords(text) >= maxWords ? "stop" : "length";
         break;
       }
-      text = combined;
-      // Emits any held first-pass text together with the recovered tail.
-      if (maxWords > 0) flushDeferred(); else onToken(accepted);
-      if (reason === "length" && maxWords > 0 && countWords(text) >= maxWords) reason = "stop";
+      emitter.dropPendingWhitespace();
+      emitter.push(accepted);
+      emitter.flushHeldForContinuation();
+      const after = emitter.text;
+      if (!after.startsWith(text) || after.length === text.length) {
+        if (reason === "stop" || reason === "length") reason = maxWords > 0 && countWords(text) >= maxWords ? "stop" : "length";
+        break;
+      }
+      text = after;
+      if (reason === "length" && maxWords > 0 && (countWords(text) >= maxWords || emitter.truncated)) reason = "stop";
     } catch {
       // Keep already-visible content; do not replace it with another provider.
       reason = "length";
@@ -160,69 +395,7 @@ export async function streamCompleteReply(stream: Stream, messages: Message[], o
     }
   }
 
-  // A normal provider stop can still be far below the server-owned tier
-  // minimum. Recover that once on the SAME provider so a greeting or tiny
-  // user message cannot collapse Choco Hazelnut (or any other tier) into
-  // a one-liner. Unknown/content-filter/cancelled endings are never extended.
-  const minimumWords = params?.minWords ?? 0;
-  if (reason === "stop" && continuations < 2 && minimumWords > 0 && countWords(text) < minimumWords && text.trim() && !signal?.aborted) {
-    const targetWords = Math.max(minimumWords, params?.targetWords ?? minimumWords);
-    const currentWords = countWords(text);
-    const missingWords = Math.max(1, targetWords - currentWords);
-    const topUpPrompt = (retry: boolean) => retry
-      ? `Your previous continuation only repeated sentences that are already in the reply above. Write ONLY brand-new sentences that move the moment forward (a new line of dialogue, a new action, or a fresh reaction), roughly ${missingWords} words. Do not reuse any wording from the reply above, do not restart it, and do not take the user's turn. Start directly with the new text.`
-      : `The assistant reply above stopped too early for this engine's fixed tier envelope. Continue that SAME assistant turn only, adding roughly ${missingWords} words of natural character-specific dialogue, action, atmosphere, or subtext until the COMPLETE reply is near ${targetWords} words. Start directly with new continuation text; do not restart, summarize, repeat the existing opening, take the user's turn, or begin a new scene. Finish naturally.`;
-    // At most two attempts: if the model restarts the reply and the repeat
-    // guard leaves nothing new, ask once more for new sentences only, rather
-    // than leaving the reply below its tier minimum.
-    for (let attempt = 0; attempt < 2 && !signal?.aborted; attempt++) {
-      const recovery: Message[] = [
-        ...messages,
-        { role: "assistant", content: text },
-        { role: "system", content: topUpPrompt(attempt > 0) },
-      ];
-      let extensionReason = "unknown";
-      continuations++;
-      let accepted = "";
-      try {
-        const next = await stream(recovery, () => {}, signal, {
-          ...params,
-          // Scale the top-up budget to the amount actually missing. The old
-          // fixed 320-token allowance could turn a 30-word top-up into another
-          // full paragraph and push a 120-word tier close to 200 words.
-          maxTokens: Math.min(
-            params?.continuationMaxTokens ?? 160,
-            Math.max(64, Math.ceil(missingWords * 1.8 + 24))
-          ),
-          onFinish: value => { extensionReason = value; },
-        });
-        if (signal?.aborted) break;
-        const suffix = depthContinuationSuffix(text, next);
-        if (suffix) {
-          const combined = maxWords > 0 ? clampReplyToWordCeiling(text + suffix, maxWords, minimumWords) : text + suffix;
-          accepted = combined.startsWith(text) ? combined.slice(text.length) : "";
-          if (accepted) {
-            text = combined;
-            // Emits any held first-pass text together with the top-up.
-            if (maxWords > 0) flushDeferred(); else onToken(accepted);
-            // Reaching a word minimum does not finish a sentence. Preserve
-            // length/unknown/filter metadata so the UI can report a cutoff.
-            reason = extensionReason;
-            if (reason === "length" && maxWords > 0 && countWords(text) >= maxWords) reason = "stop";
-          }
-        }
-      } catch {
-        // A tier-depth top-up is best-effort. Keep the valid first completion
-        // instead of turning an otherwise successful reply into a provider fail.
-        break;
-      }
-      if (accepted) break;
-    }
-  }
-
-  // Top-up added nothing (or failed): release the held first pass as-is.
-  flushDeferred();
-
+  text = emitter.finish();
   const finishReason = signal?.aborted ? "cancelled" : reason;
   params?.onFinish?.(finishReason);
   return { text, finishReason, continuations };

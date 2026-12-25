@@ -17,42 +17,52 @@ import {
   summarizeConversation,
   RECENT_MESSAGE_WINDOW,
   SUMMARIZE_TRIGGER,
-  isGroqConfigured,
-  getGroqKeys,
-  synthesizeGroqSpeech,
-  splitForSpeech,
-  concatWavBuffers,
-  TTS_VOICES,
   parseSpiceLevel,
   parseRoleplayStyle,
-  cleanAssistantResponse,
   withPersonaAnchor,
   maxTokensForIntelligence,
 } from "../lib/providers";
+import { ReplyStreamCleaner } from "../lib/providers/streamCleanup";
+import { isRepeatRequest } from "../lib/providers/replyRepeat";
 import { estimateTokens, hazelnutContextEnabled, buildRecallQuery, recallTerms, selectHazelnutContext, hazelnutMinHistoryTokens } from "../lib/hazelnutContext";
 import { withTokenAccounting } from "../lib/providers/tokenStats";
 import { planReply } from "../lib/providers/replyPolicy";
-import { buildDirectorTailNote, buildRoleplayTurnGuard, formatRoleplayInput, insertDirectorNote, sanitizeSceneDirective } from "../lib/roleplayInput";
-import type { GenParams, TtsVoice } from "../lib/providers";
+import { buildDirectorTailNote, buildRoleplayTurnGuard, detectSpeakerHandoff, formatRoleplayInput, insertDirectorNote, sanitizeSceneDirective } from "../lib/roleplayInput";
+import type { GenParams, UserPersona } from "../lib/providers";
 import { resolveEngineForTier, normalizeMembershipTier, PREMIUM_ENGINE_ID } from "../lib/providers/engines";
 import { computeRelationshipLevel } from "../lib/relationship";
 import { isMatureSceneActive } from "../lib/providers/matureScene";
+import { synthesizeCharacterSpeech, SpeechInputError, SpeechUnavailableError, SpeechSynthesisError } from "../lib/providers/tts";
+import { userFacingError } from "../lib/userFacingErrors";
 
 const router = Router();
 
 const MAX_MESSAGE_LENGTH = 4000;
-// Prevent overlapping generations on the same server instance.
+// Prevent overlapping generations/mutations on the same server instance.
+// Locks are scoped per conversation thread so one story never blocks another
+// story of the same character. Legacy unscoped chats share a ":legacy" key.
 const activeGenerations = new Set<string>();
 const activeSummaries = new Set<string>();
-router.use((req, res, next) => {
-  const characterId = req.path.split("/")[1];
-  const changesHistory = req.method === "DELETE" || req.method === "PUT" || !!req.body?.editMessageId;
-  if ((req.method !== "GET" && activeGenerations.has(characterId)) || (changesHistory && activeSummaries.has(characterId))) {
-    res.status(409).json({ error: "A reply is still being saved. Try again in a moment." });
-    return;
-  }
-  next();
-});
+// Characters currently being wiped wholesale (bulk delete / full reset).
+const activeBulkDeletes = new Set<string>();
+
+function conversationLockKey(characterId: string, conversationId?: string | null): string {
+  return conversationId ? `${characterId}:${conversationId}` : `${characterId}:legacy`;
+}
+
+function hasActiveWorkForCharacter(characterId: string): boolean {
+  if (activeBulkDeletes.has(characterId)) return true;
+  const prefix = `${characterId}:`;
+  for (const key of activeGenerations) if (key.startsWith(prefix)) return true;
+  for (const key of activeSummaries) if (key.startsWith(prefix)) return true;
+  return false;
+}
+
+function conversationThreadBusy(characterId: string, conversationId?: string | null): boolean {
+  if (activeBulkDeletes.has(characterId)) return true;
+  const key = conversationLockKey(characterId, conversationId);
+  return activeGenerations.has(key) || activeSummaries.has(key);
+}
 
 // ---------------------------------------------------------------------------
 // System prompt cache - avoids rebuilding prompts for unchanged characters
@@ -96,6 +106,650 @@ function setCachedPrompt(key: string, prompt: string): void {
     }
   }
   promptCache.set(key, { prompt, expiresAt: Date.now() + PROMPT_CACHE_TTL_MS });
+}
+
+// ---------------------------------------------------------------------------
+// Conversation threads, message variants, pins, persona, and memory scope
+// ---------------------------------------------------------------------------
+// The conversation/pin tables are new. Route-level test harnesses that only
+// mock the original character/user/message models must keep working, so every
+// use of those models is capability-guarded and falls back to the legacy
+// single-thread Character.memory* fields.
+// ---------------------------------------------------------------------------
+type ConversationRow = {
+  id: string;
+  characterId: string;
+  userId: string;
+  title: string;
+  memorySummary: string;
+  summarizedThrough: number;
+  recallAfterCreatedAt: Date | null;
+  recallAfterId: string;
+  explicitEverUsed: boolean;
+  createdAt?: Date;
+  updatedAt?: Date;
+};
+
+type PinRow = {
+  id: string;
+  characterId?: string;
+  userId?: string;
+  conversationId?: string | null;
+  content: string;
+  category?: string;
+  createdAt?: Date;
+  updatedAt?: Date;
+};
+
+type MessageVariantCarrier = {
+  id?: string;
+  role?: string;
+  content: string;
+  createdAt?: Date;
+  variantsJson?: string | null;
+  activeVariant?: number | null;
+  conversationId?: string | null;
+};
+
+function conversationDelegate(): any | null {
+  const delegate = (prisma as any).conversation;
+  if (!delegate || typeof delegate !== "object") return null;
+  if (
+    typeof delegate.findMany !== "function" &&
+    typeof delegate.findFirst !== "function" &&
+    typeof delegate.findUnique !== "function"
+  ) return null;
+  return delegate;
+}
+
+function pinnedMemoryDelegate(): any | null {
+  const delegate = (prisma as any).pinnedMemory;
+  if (!delegate || typeof delegate !== "object") return null;
+  if (typeof delegate.findMany !== "function" && typeof delegate.findFirst !== "function") return null;
+  return delegate;
+}
+
+function conversationTime(conversation: ConversationRow): number {
+  const value = conversation.updatedAt ?? conversation.createdAt;
+  const time = value ? new Date(value).getTime() : 0;
+  return Number.isFinite(time) ? time : 0;
+}
+
+// Monotonic timestamps for explicit conversation mutations (create / open /
+// touch). Using a strictly increasing wall-clock stamp keeps "most recently
+// updated is active" deterministic even when the surrounding store injects a
+// fixed clock for seeded rows.
+let lastConversationStamp = 0;
+function nextConversationStamp(): Date {
+  const now = Date.now();
+  lastConversationStamp = Math.max(now, lastConversationStamp + 1);
+  return new Date(lastConversationStamp);
+}
+
+async function listConversations(characterId: string, userId: string): Promise<ConversationRow[]> {
+  const delegate = conversationDelegate();
+  if (!delegate) return [];
+  let rows: ConversationRow[] = [];
+  try {
+    if (typeof delegate.findMany === "function") {
+      const found = await delegate.findMany({
+        where: { characterId, userId },
+        orderBy: [{ updatedAt: "desc" }, { createdAt: "desc" }, { id: "desc" }],
+      });
+      rows = Array.isArray(found) ? found : [];
+    } else if (typeof delegate.findFirst === "function") {
+      const one = await delegate.findFirst({
+        where: { characterId, userId },
+        orderBy: [{ updatedAt: "desc" }, { createdAt: "desc" }, { id: "desc" }],
+      });
+      rows = one ? [one] : [];
+    }
+  } catch (err) {
+    console.warn("[chat] conversation list unavailable:", err);
+    return [];
+  }
+  // Mocks may ignore orderBy; enforce the same ordering in memory.
+  return rows
+    .map((row, index) => ({ row, index }))
+    .sort((a, b) => conversationTime(b.row) - conversationTime(a.row) || a.index - b.index)
+    .map(entry => entry.row);
+}
+
+async function getConversationForUser(characterId: string, userId: string, conversationId: string): Promise<ConversationRow | null> {
+  const delegate = conversationDelegate();
+  if (!delegate) return null;
+  try {
+    if (typeof delegate.findFirst === "function") {
+      const found = await delegate.findFirst({ where: { id: conversationId, characterId, userId } });
+      return found ?? null;
+    }
+    if (typeof delegate.findUnique === "function") {
+      const found = await delegate.findUnique({ where: { id: conversationId } });
+      if (found && found.characterId === characterId && found.userId === userId) return found;
+    }
+  } catch (err) {
+    console.warn("[chat] conversation lookup unavailable:", err);
+  }
+  return null;
+}
+
+async function clearLegacyCharacterMemory(characterId: string): Promise<void> {
+  if (typeof (prisma.character as any)?.update !== "function") return;
+  try {
+    await prisma.character.update({
+      where: { id: characterId },
+      data: { memorySummary: "", summarizedThrough: 0, recallAfterCreatedAt: null, recallAfterId: "" },
+    });
+  } catch (err) {
+    console.warn("[chat] could not clear legacy character memory:", err);
+  }
+}
+
+// Coalesce concurrent first-open requests for the same (user, character) so
+// two parallel GETs never race to create duplicate default stories.
+const defaultConversationInFlight = new Map<string, Promise<ConversationRow | null>>();
+
+async function ensureDefaultConversation(characterId: string, userId: string, character: any): Promise<ConversationRow | null> {
+  const delegate = conversationDelegate();
+  if (!delegate) return null;
+  const existing = await listConversations(characterId, userId);
+  if (existing.length > 0) return existing[0];
+  if (typeof delegate.create !== "function") return null;
+
+  const flightKey = `${userId}:${characterId}`;
+  const inFlight = defaultConversationInFlight.get(flightKey);
+  if (inFlight) return inFlight;
+
+  const work = (async (): Promise<ConversationRow | null> => {
+    const createInTx = async (tx: any): Promise<ConversationRow | null> => {
+      if (typeof tx.$executeRaw === "function") {
+        try {
+          await tx.$executeRaw`SELECT id FROM \`Character\` WHERE id = ${characterId} FOR UPDATE`;
+        } catch {
+          // Non-SQL test doubles may not support FOR UPDATE; single-flight still serializes in-process.
+        }
+      }
+      const txConv = tx.conversation ?? delegate;
+      if (txConv && typeof txConv.findMany === "function") {
+        const rechecked = await txConv.findMany({
+          where: { characterId, userId },
+          orderBy: [{ updatedAt: "desc" }, { createdAt: "desc" }, { id: "desc" }],
+        });
+        if (Array.isArray(rechecked) && rechecked.length > 0) return rechecked[0];
+      } else if (txConv && typeof txConv.findFirst === "function") {
+        const rechecked = await txConv.findFirst({
+          where: { characterId, userId },
+          orderBy: [{ updatedAt: "desc" }, { createdAt: "desc" }, { id: "desc" }],
+        });
+        if (rechecked) return rechecked;
+      }
+
+      const created: ConversationRow = await txConv.create({
+        data: {
+          characterId,
+          userId,
+          title: "New story",
+          memorySummary: character.memorySummary ?? "",
+          summarizedThrough: Number.isInteger(character.summarizedThrough) ? character.summarizedThrough : 0,
+          recallAfterCreatedAt: character.recallAfterCreatedAt ?? null,
+          recallAfterId: character.recallAfterId ?? "",
+          explicitEverUsed: Boolean(character.explicitEverUsed),
+        },
+      });
+      // Adopt legacy unscoped messages into the freshly created default thread.
+      const txMsg = tx.message ?? (prisma.message as any);
+      if (txMsg && typeof txMsg.updateMany === "function") {
+        try {
+          await txMsg.updateMany({
+            where: { characterId, userId, conversationId: null },
+            data: { conversationId: created.id },
+          });
+        } catch (err) {
+          console.warn("[chat] could not adopt legacy messages into default conversation:", err);
+        }
+      }
+      // Memory now lives on the conversation. Character.explicitEverUsed remains
+      // the character-wide relationship marker.
+      const txChar = tx.character ?? (prisma.character as any);
+      if (txChar && typeof txChar.update === "function") {
+        try {
+          await txChar.update({
+            where: { id: characterId },
+            data: { memorySummary: "", summarizedThrough: 0, recallAfterCreatedAt: null, recallAfterId: "" },
+          });
+        } catch (err) {
+          console.warn("[chat] could not clear legacy character memory:", err);
+        }
+      }
+      return created;
+    };
+
+    if (typeof (prisma as any).$transaction === "function") {
+      return prisma.$transaction(tx => createInTx(tx));
+    }
+    return createInTx(prisma);
+  })().finally(() => {
+    defaultConversationInFlight.delete(flightKey);
+  });
+
+  defaultConversationInFlight.set(flightKey, work);
+  return work;
+}
+
+async function resolveConversationForRequest(
+  characterId: string,
+  userId: string,
+  character: any,
+  conversationIdRaw: unknown
+): Promise<{ conversation: ConversationRow | null; error?: string }> {
+  const delegate = conversationDelegate();
+  if (!delegate) return { conversation: null };
+  const conversationId = typeof conversationIdRaw === "string" && conversationIdRaw.trim() ? conversationIdRaw.trim() : null;
+  if (conversationId) {
+    const conversation = await getConversationForUser(characterId, userId, conversationId);
+    if (!conversation) return { conversation: null, error: "Conversation not found." };
+    return { conversation };
+  }
+  return { conversation: await ensureDefaultConversation(characterId, userId, character) };
+}
+
+async function createFreshConversation(characterId: string, userId: string, rawTitle: unknown): Promise<ConversationRow | null> {
+  const delegate = conversationDelegate();
+  if (!delegate || typeof delegate.create !== "function") return null;
+  const title = typeof rawTitle === "string" && rawTitle.trim() ? rawTitle.trim().slice(0, 120) : "New story";
+  const stamp = nextConversationStamp();
+  return delegate.create({
+    data: {
+      characterId,
+      userId,
+      title,
+      memorySummary: "",
+      summarizedThrough: 0,
+      recallAfterCreatedAt: null,
+      recallAfterId: "",
+      explicitEverUsed: false,
+      createdAt: stamp,
+      updatedAt: stamp,
+    },
+  });
+}
+
+async function touchConversation(conversationId?: string | null): Promise<void> {
+  if (!conversationId) return;
+  const delegate = conversationDelegate();
+  if (!delegate || typeof delegate.update !== "function") return;
+  try {
+    await delegate.update({ where: { id: conversationId }, data: { updatedAt: nextConversationStamp() } });
+  } catch {
+    // Ordering metadata is best-effort; never fail a chat turn over it.
+  }
+}
+
+/** Migrates legacy unscoped messages/memory into a default story on first use. */
+async function migrateLegacyIntoDefaultIfNeeded(characterId: string, userId: string, character: any): Promise<void> {
+  if (!conversationDelegate()) return;
+  const existing = await listConversations(characterId, userId);
+  if (existing.length > 0) return;
+  let legacyMessages = 0;
+  if (typeof (prisma.message as any)?.count === "function") {
+    try {
+      legacyMessages = await prisma.message.count({ where: { characterId, userId } });
+    } catch {
+      legacyMessages = 0;
+    }
+  }
+  const hasLegacyMemory = Boolean(
+    (character.memorySummary ?? "").trim() ||
+    (Number.isInteger(character.summarizedThrough) && character.summarizedThrough > 0) ||
+    (character.recallAfterCreatedAt && character.recallAfterId)
+  );
+  if (legacyMessages > 0 || hasLegacyMemory) {
+    await ensureDefaultConversation(characterId, userId, character);
+  }
+}
+
+function messageScopeWhere(
+  characterId: string,
+  userId: string,
+  conversation: ConversationRow | null
+): { characterId: string; userId: string; conversationId?: string } {
+  return conversation
+    ? { characterId, userId, conversationId: conversation.id }
+    : { characterId, userId };
+}
+
+type MemoryScope = {
+  memorySummary: string;
+  summarizedThrough: number;
+  recallAfterCreatedAt: Date | null;
+  recallAfterId: string;
+  explicitEverUsed: boolean;
+};
+
+function memoryScopeFor(character: any, conversation: ConversationRow | null): MemoryScope {
+  if (conversation) {
+    return {
+      memorySummary: conversation.memorySummary ?? "",
+      summarizedThrough: Number.isInteger(conversation.summarizedThrough) ? conversation.summarizedThrough : 0,
+      recallAfterCreatedAt: conversation.recallAfterCreatedAt ?? null,
+      recallAfterId: conversation.recallAfterId ?? "",
+      explicitEverUsed: Boolean(conversation.explicitEverUsed),
+    };
+  }
+  return {
+    memorySummary: character.memorySummary ?? "",
+    summarizedThrough: Number.isInteger(character.summarizedThrough) ? character.summarizedThrough : 0,
+    recallAfterCreatedAt: character.recallAfterCreatedAt ?? null,
+    recallAfterId: character.recallAfterId ?? "",
+    explicitEverUsed: Boolean(character.explicitEverUsed),
+  };
+}
+
+function recallCutoffClause(scope: MemoryScope): Record<string, unknown>[] {
+  if (!scope.recallAfterCreatedAt) return [];
+  return [{
+    OR: [
+      { createdAt: { gt: scope.recallAfterCreatedAt } },
+      { createdAt: scope.recallAfterCreatedAt, id: { gt: scope.recallAfterId } },
+    ],
+  }];
+}
+
+/** Bounded older-history recall: one recent-candidate sweep (so semantic
+ * matches that never contain a query keyword are still found) plus one
+ * keyword sweep. Both are scoped to the active conversation and respect the
+ * forget-memory recall cutoff. */
+async function fetchOlderHistoryRecall(options: {
+  characterId: string;
+  userId: string;
+  conversation: ConversationRow | null;
+  oldest: { id: string; createdAt: Date } | undefined;
+  terms: string[];
+  scope: MemoryScope;
+}): Promise<Array<{ id: string; role: string; content: string; createdAt: Date }>> {
+  const { characterId, userId, conversation, oldest, terms, scope } = options;
+  if (!oldest || terms.length === 0 || typeof (prisma.message as any).findMany !== "function") return [];
+  const conversationFilter = conversation ? { conversationId: conversation.id } : {};
+  const olderClause = {
+    OR: [
+      { createdAt: { lt: oldest.createdAt } },
+      { createdAt: oldest.createdAt, id: { lt: oldest.id } },
+    ],
+  };
+  const cutoffClause = recallCutoffClause(scope);
+  const results = new Map<string, { id: string; role: string; content: string; createdAt: Date }>();
+
+  try {
+    const recentOlder = await prisma.message.findMany({
+      where: {
+        characterId, userId, ...conversationFilter,
+        AND: [olderClause, ...cutoffClause],
+      },
+      orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+      take: 24,
+      select: { id: true, role: true, content: true, createdAt: true },
+    });
+    for (const row of recentOlder ?? []) results.set(row.id, row);
+  } catch {
+    // Existing memory + the recent exchange remain available on a DB
+    // retrieval failure. Never fail the reply for an optional callback.
+    console.warn("[hazelnut-context] Recent older-history lookup unavailable.");
+  }
+
+  try {
+    const keywordOlder = await prisma.message.findMany({
+      where: {
+        characterId, userId, ...conversationFilter,
+        AND: [
+          olderClause,
+          { OR: terms.map(term => ({ content: { contains: term } })) },
+          ...cutoffClause,
+        ],
+      },
+      orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+      take: 16,
+      select: { id: true, role: true, content: true, createdAt: true },
+    });
+    for (const row of keywordOlder ?? []) results.set(row.id, row);
+  } catch {
+    console.warn("[hazelnut-context] Older-history lookup unavailable.");
+  }
+
+  return [...results.values()];
+}
+
+// ---------------------------------------------------------------------------
+// Variants: regenerate and assistant edits append a new variant rather than
+// overwriting the previous reply; swipe activates any stored variant.
+// ---------------------------------------------------------------------------
+function storedVariants(message: MessageVariantCarrier): string[] | null {
+  if (typeof message.variantsJson === "string" && message.variantsJson.trim()) {
+    try {
+      const parsed: unknown = JSON.parse(message.variantsJson);
+      if (Array.isArray(parsed)) {
+        const clean = parsed.filter((value): value is string => typeof value === "string");
+        if (clean.length > 0) return clean;
+      }
+    } catch {
+      // Malformed legacy data falls back to the visible content.
+    }
+  }
+  return null;
+}
+
+function messageVariants(message: MessageVariantCarrier): string[] {
+  return storedVariants(message) ?? [message.content];
+}
+
+function activeVariantFor(message: MessageVariantCarrier, variants = messageVariants(message)): number {
+  const index = typeof message.activeVariant === "number" && Number.isInteger(message.activeVariant)
+    ? message.activeVariant
+    : 0;
+  return index >= 0 && index < variants.length ? index : 0;
+}
+
+function serializeMessage(message: MessageVariantCarrier & { id: string; role: string }): Record<string, unknown> {
+  const variants = messageVariants(message);
+  const activeVariant = activeVariantFor(message, variants);
+  const content = variants[activeVariant] ?? message.content;
+  return {
+    id: message.id,
+    role: message.role,
+    content,
+    createdAt: message.createdAt,
+    ...(message.conversationId !== undefined ? { conversationId: message.conversationId } : {}),
+    activeVariant,
+    variantCount: variants.length,
+    variants,
+  };
+}
+
+/** Appends/reuses a variant and returns the new active index. */
+function withAppendedVariant(message: MessageVariantCarrier, newText: string): { variants: string[]; index: number } {
+  const variants = messageVariants(message);
+  const currentIndex = activeVariantFor(message, variants);
+  const currentContent = variants[currentIndex] ?? message.content;
+  if (currentContent === newText) return { variants, index: currentIndex };
+  const existingIndex = variants.indexOf(newText);
+  if (existingIndex >= 0) return { variants, index: existingIndex };
+  variants.push(newText);
+  return { variants, index: variants.length - 1 };
+}
+
+// ---------------------------------------------------------------------------
+// Pins, persona, and prompt cache helpers
+// ---------------------------------------------------------------------------
+function normalizePin(pin: any): PinRow {
+  return {
+    id: pin?.id,
+    characterId: pin?.characterId,
+    userId: pin?.userId,
+    conversationId: pin?.conversationId ?? null,
+    content: typeof pin?.content === "string" ? pin.content : String(pin?.content ?? ""),
+    category: typeof pin?.category === "string" ? pin.category : "fact",
+    createdAt: pin?.createdAt,
+    updatedAt: pin?.updatedAt,
+  };
+}
+
+async function listPinRows(
+  characterId: string,
+  userId: string,
+  options: { conversationId?: string | null; includeAll?: boolean } = {}
+): Promise<PinRow[]> {
+  const delegate = pinnedMemoryDelegate();
+  if (!delegate || typeof delegate.findMany !== "function") return [];
+  const where: Record<string, unknown> = { characterId, userId };
+  if (!options.includeAll) {
+    if (options.conversationId) {
+      where.OR = [{ conversationId: null }, { conversationId: options.conversationId }];
+    } else {
+      where.conversationId = null;
+    }
+  }
+  try {
+    const rows = await delegate.findMany({
+      where,
+      orderBy: [{ createdAt: "asc" }, { id: "asc" }],
+      take: 100,
+    });
+    return (Array.isArray(rows) ? rows : []).map(normalizePin);
+  } catch (err) {
+    console.warn("[chat] pinned memories unavailable:", err);
+    return [];
+  }
+}
+
+async function findPinForUser(characterId: string, userId: string, pinId: string): Promise<PinRow | null> {
+  const delegate = pinnedMemoryDelegate();
+  if (!delegate) return null;
+  try {
+    if (typeof delegate.findFirst === "function") {
+      const found = await delegate.findFirst({ where: { id: pinId, characterId, userId } });
+      return found ? normalizePin(found) : null;
+    }
+    if (typeof delegate.findUnique === "function") {
+      const found = await delegate.findUnique({ where: { id: pinId } });
+      if (found && found.characterId === characterId && found.userId === userId) return normalizePin(found);
+    }
+  } catch (err) {
+    console.warn("[chat] pinned memory lookup unavailable:", err);
+  }
+  return null;
+}
+
+async function fetchPinsForPrompt(characterId: string, userId: string, conversationId?: string | null): Promise<string[]> {
+  const rows = await listPinRows(characterId, userId, { conversationId: conversationId ?? null });
+  return rows
+    .map(pin => pin.content.trim().slice(0, 500))
+    .filter(Boolean)
+    .slice(0, 40);
+}
+
+const MAX_MEMORY_PANEL_PINS = 100;
+const MAX_MEMORY_PANEL_PIN_LENGTH = 2000;
+
+/** Accepts the memory panel's plain string list of pinned facts without
+ * truncating user pins down to an artificially small count or length. */
+function cleanSafePins(value: unknown): string[] | null {
+  if (!Array.isArray(value)) return null;
+  return value
+    .filter((item): item is string => typeof item === "string")
+    .map(item => item.trim().slice(0, MAX_MEMORY_PANEL_PIN_LENGTH))
+    .filter(Boolean)
+    .slice(0, MAX_MEMORY_PANEL_PINS);
+}
+
+function normalizePinMatchKey(text: string): string {
+  return text.replace(/\s+/g, " ").trim();
+}
+
+async function replaceScopedPinRows(
+  characterId: string,
+  userId: string,
+  conversationId: string | null,
+  contents: string[]
+): Promise<void> {
+  const where: Record<string, unknown> = conversationId
+    ? { characterId, userId, OR: [{ conversationId: null }, { conversationId }] }
+    : { characterId, userId, conversationId: null };
+  await prisma.$transaction(async tx => {
+    const pins = (tx as any).pinnedMemory;
+    if (!pins) return;
+    let existing: PinRow[] = [];
+    if (typeof pins.findMany === "function") {
+      const rows = await pins.findMany({
+        where,
+        orderBy: [{ createdAt: "asc" }, { id: "asc" }],
+      });
+      existing = (Array.isArray(rows) ? rows : []).map(normalizePin);
+    }
+
+    // Preserve character-wide (conversationId === null) pins as character-wide
+    // instead of deleting and recreating them as single-story pins.
+    const usedIds = new Set<string>();
+    const toCreate: Array<{ content: string; conversationId: string | null; category: string }> = [];
+    const toUpdate: Array<{ id: string; content: string }> = [];
+
+    // Prefer global pins first when matching identical text so character-wide
+    // scope is never accidentally downgraded.
+    const orderedExisting = [
+      ...existing.filter(pin => pin.conversationId === null),
+      ...existing.filter(pin => pin.conversationId !== null),
+    ];
+
+    for (const content of contents) {
+      const exact = orderedExisting.find(pin => !usedIds.has(pin.id) && pin.content.trim() === content);
+      const normalizedKey = normalizePinMatchKey(content);
+      const matched = exact ?? orderedExisting.find(
+        pin => !usedIds.has(pin.id) && normalizePinMatchKey(pin.content) === normalizedKey
+      );
+      if (matched) {
+        usedIds.add(matched.id);
+        if (matched.content !== content && typeof pins.update === "function") {
+          toUpdate.push({ id: matched.id, content });
+        }
+      } else {
+        toCreate.push({ content, conversationId, category: "fact" });
+      }
+    }
+
+    const removedIds = existing.filter(pin => !usedIds.has(pin.id)).map(pin => pin.id);
+    if (removedIds.length > 0 && typeof pins.deleteMany === "function") {
+      await pins.deleteMany({ where: { id: { in: removedIds }, characterId, userId } });
+    } else if (existing.length === 0 && typeof pins.findMany !== "function" && typeof pins.deleteMany === "function") {
+      await pins.deleteMany({ where });
+    }
+    for (const update of toUpdate) {
+      await pins.update({ where: { id: update.id }, data: { content: update.content } });
+    }
+    if (typeof pins.create === "function") {
+      for (const item of toCreate) {
+        await pins.create({
+          data: {
+            characterId,
+            userId,
+            conversationId: item.conversationId,
+            content: item.content,
+            category: item.category,
+          },
+        });
+      }
+    }
+  });
+}
+
+function buildUserPersona(user: any): UserPersona {
+  return {
+    name: typeof user?.personaName === "string" ? user.personaName : null,
+    gender: typeof user?.personaGender === "string" ? user.personaGender : null,
+    pronouns: typeof user?.personaPronouns === "string" ? user.personaPronouns : null,
+    details: typeof user?.personaDetails === "string" ? user.personaDetails : null,
+  };
+}
+
+function personaCacheKey(persona: UserPersona): string {
+  return [persona.name ?? "", persona.gender ?? "", persona.pronouns ?? "", persona.details ?? ""].join("\u0001");
 }
 
 // ---------------------------------------------------------------------------
@@ -153,24 +807,45 @@ router.post("/bulk-delete", asyncHandler(async (req, res) => {
     select: { id: true },
   });
   const ownedIds = owned.map((c: { id: string }) => c.id);
-  if (ownedIds.some(id => activeGenerations.has(id) || activeSummaries.has(id))) return res.status(409).json({ error: "Wait for the active reply to finish before clearing history." });
+  if (ownedIds.some(id => hasActiveWorkForCharacter(id))) return res.status(409).json({ error: "Wait for the active reply to finish before clearing history." });
 
   if (ownedIds.length === 0) {
     return res.json({ ok: true, deletedCount: 0 });
   }
 
-  ownedIds.forEach(id => activeGenerations.add(id));
+  ownedIds.forEach(id => activeBulkDeletes.add(id));
   try {
     await prisma.$transaction(async tx => {
       await tx.message.deleteMany({ where: { characterId: { in: ownedIds }, userId } });
+      if (typeof (tx as any).conversation?.updateMany === "function") {
+        await (tx as any).conversation.updateMany({
+          where: { characterId: { in: ownedIds }, userId },
+          data: {
+            memorySummary: "", summarizedThrough: 0, recallAfterCreatedAt: null, recallAfterId: "", explicitEverUsed: false,
+          },
+        });
+      }
+      if (typeof (tx as any).pinnedMemory?.deleteMany === "function") {
+        await (tx as any).pinnedMemory.deleteMany({ where: { characterId: { in: ownedIds }, userId } });
+      }
       await tx.character.updateMany({ where: { id: { in: ownedIds }, ownerId: userId }, data: {
         memorySummary: "", summarizedThrough: 0, recallAfterCreatedAt: null, recallAfterId: "", explicitEverUsed: false,
       } });
     });
-  } finally { ownedIds.forEach(id => activeGenerations.delete(id)); }
+  } finally { ownedIds.forEach(id => activeBulkDeletes.delete(id)); }
 
   return res.json({ ok: true, deletedCount: ownedIds.length });
 }));
+
+const DEFAULT_HISTORY_PAGE_SIZE = 100;
+const MAX_HISTORY_PAGE_SIZE = 200;
+
+function parseHistoryLimit(raw: unknown): number {
+  if (typeof raw !== "string" && typeof raw !== "number") return DEFAULT_HISTORY_PAGE_SIZE;
+  const parsed = Number(raw);
+  if (!Number.isInteger(parsed) || parsed < 1) return DEFAULT_HISTORY_PAGE_SIZE;
+  return Math.min(MAX_HISTORY_PAGE_SIZE, parsed);
+}
 
 router.get("/:characterId", asyncHandler(async (req, res) => {
   const userId = await getCurrentUserId(req);
@@ -182,20 +857,82 @@ router.get("/:characterId", asyncHandler(async (req, res) => {
     return res.status(404).json({ error: "Character not found." });
   }
 
-  // OPTIMIZATION: Only select fields needed for chat rendering.
-  // NOTE: id and createdAt MUST stay — the frontend uses each message's id
-  // to target edit / delete / regenerate requests, and this endpoint is the
-  // only place it gets that id from.
-  const messages = await prisma.message.findMany({
-    where: { characterId, userId },
-    orderBy: [{ createdAt: "asc" }, { id: "asc" }],
-    select: { id: true, role: true, content: true, createdAt: true },
-  });
+  const requestedConversationId = typeof req.query.conversationId === "string" ? req.query.conversationId : undefined;
+  if (requestedConversationId && !conversationDelegate()) {
+    return res.status(404).json({ error: "Conversation not found." });
+  }
+  const { conversation, error: conversationError } = await resolveConversationForRequest(
+    characterId, userId, character, requestedConversationId
+  );
+  if (conversationError) return res.status(404).json({ error: conversationError });
 
-  const relationshipLevel = computeRelationshipLevel(messages.length, character.explicitEverUsed);
+  const conversations = await listConversations(characterId, userId);
+  const scopeWhere = messageScopeWhere(characterId, userId, conversation);
+  const limit = parseHistoryLimit(req.query.limit);
+  const rawBefore = req.query.before ?? req.query.beforeId ?? req.query.cursor;
+  const beforeId = typeof rawBefore === "string" && rawBefore.trim() ? rawBefore.trim() : null;
+
+  let pageRows: any[] = [];
+  let hasMore = false;
+  let anchorMissing = false;
+  let beforeClause: Record<string, unknown> | null = null;
+  if (beforeId) {
+    const anchor = await prisma.message.findFirst({
+      where: { ...scopeWhere, id: beforeId },
+      select: { id: true, createdAt: true },
+    });
+    if (!anchor) {
+      anchorMissing = true;
+    } else {
+      beforeClause = {
+        OR: [
+          { createdAt: { lt: anchor.createdAt } },
+          { createdAt: anchor.createdAt, id: { lt: anchor.id } },
+        ],
+      };
+    }
+  }
+
+  if (!anchorMissing) {
+    // Load only the latest page (or the page strictly before `beforeId`) and
+    // reverse into chronological ascending order so long histories stay fast.
+    const fetched = await prisma.message.findMany({
+      where: beforeClause ? { ...scopeWhere, AND: [beforeClause] } : scopeWhere,
+      orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+      take: limit + 1,
+      select: { id: true, role: true, content: true, createdAt: true, variantsJson: true, activeVariant: true, conversationId: true },
+    });
+    hasMore = fetched.length > limit;
+    pageRows = (hasMore ? fetched.slice(0, limit) : fetched).reverse();
+  }
+
+  const serializedMessages = pageRows.map(serializeMessage);
+  const nextCursor = hasMore && pageRows.length > 0 ? pageRows[0].id : null;
+  // Relationship level is character-wide (persisted on Character), not a
+  // per-thread counter; each new conversation still starts from the same bond.
+  const totalMessages = typeof (prisma.message as any).count === "function"
+    ? await prisma.message.count({ where: { characterId, userId } })
+    : serializedMessages.length;
+  const relationshipLevel = computeRelationshipLevel(
+    totalMessages,
+    Boolean(character.explicitEverUsed)
+  );
 
   res.set("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0");
-  return res.json({ character, messages, relationshipLevel });
+  return res.json({
+    character,
+    conversation: conversation ?? null,
+    conversations,
+    messages: serializedMessages,
+    relationshipLevel,
+    hasMore,
+    nextCursor,
+    pagination: {
+      limit,
+      hasMore,
+      nextCursor,
+    },
+  });
 }));
 
 // Events (provider failover, stream end) are interleaved with reply text using an
@@ -213,34 +950,56 @@ router.post("/:characterId", asyncHandler(async (req, res) => {
   const limit = checkRateLimit(`chat:${userId}`, 30, 60);
   if (limit.limited) {
     res.set("Retry-After", String(limit.retryAfterSeconds));
-    return res.status(429).json({
-      error: "You're sending messages faster than the free-tier providers can keep up with. Please slow down a bit.",
-    });
+    return res.status(429).json({ error: userFacingError("chatRateLimit") });
   }
 
   const [character, requestingUser] = await Promise.all([
     prisma.character.findUnique({ where: { id: characterId } }),
-    prisma.user.findUnique({ where: { id: userId }, select: { membershipTier: true, explicitMode: true } }),
+    prisma.user.findUnique({
+      where: { id: userId },
+      select: {
+        membershipTier: true,
+        explicitMode: true,
+        personaName: true,
+        personaGender: true,
+        personaPronouns: true,
+        personaDetails: true,
+      },
+    }),
   ]);
   if (!character || character.ownerId !== userId) {
     return res.status(404).json({ error: "Character not found." });
   }
-  if (activeGenerations.has(characterId)) {
+  const body = req.body ?? {};
+  const { conversation, error: conversationError } = await resolveConversationForRequest(
+    characterId,
+    userId,
+    character,
+    body.conversationId
+  );
+  if (conversationError) {
+    return res.status(404).json({ error: conversationError });
+  }
+  const lockKey = conversationLockKey(characterId, conversation?.id ?? null);
+  if (activeBulkDeletes.has(characterId) || activeGenerations.has(lockKey)) {
     return res.status(409).json({ error: "A reply is still being saved. Try again in a moment." });
   }
-  if (req.body?.editMessageId && activeSummaries.has(characterId)) {
+  if (body.editMessageId && activeSummaries.has(lockKey)) {
     return res.status(409).json({ error: "Memory is being updated. Try again in a moment." });
   }
-  activeGenerations.add(characterId);
+  activeGenerations.add(lockKey);
   try {
   // Legacy "ultra"/"supreme" accounts count as Plus; anything else is Free.
   const membershipTier = normalizeMembershipTier(requestingUser?.membershipTier);
 
-  const body = req.body ?? {};
+  let memoryScope = memoryScopeFor(character, conversation);
+  const messageScope = messageScopeWhere(characterId, userId, conversation);
+  const userPersona = buildUserPersona(requestingUser);
+  const pinnedMemories = await fetchPinsForPrompt(characterId, userId, conversation?.id ?? null);
   const isRegenerate = body.regenerate === true;
   const requestId = typeof body.requestId === "string" && /^[a-zA-Z0-9-]{16,80}$/.test(body.requestId) ? body.requestId : null;
   const turnId = requestId && !isRegenerate && !body.editMessageId && typeof body.message === "string" && body.message.trim()
-    ? createHash("sha256").update(JSON.stringify([userId, characterId, requestId])).digest("hex") : null;
+    ? createHash("sha256").update(JSON.stringify([userId, characterId, conversation?.id ?? "", requestId])).digest("hex") : null;
   const storyContext = buildStoryContext(body.story);
   const editMessageId = typeof body.editMessageId === "string" ? body.editMessageId : null;
   const editContent = typeof body.editContent === "string" ? body.editContent.trim().slice(0, MAX_MESSAGE_LENGTH) : "";
@@ -308,56 +1067,90 @@ router.post("/:characterId", asyncHandler(async (req, res) => {
   }
 
   let regenTargetId: string | null = null;
+  let regenTarget: (MessageVariantCarrier & { id: string; role: string }) | null = null;
+  let regenVariantsEvent: { count: number; activeVariant: number; messageId: string } | null = null;
+  let editTarget: { id: string; createdAt: Date; content: string } | null = null;
+  let pendingEditMemoryInvalidation: {
+    memorySummary: string;
+    summarizedThrough: number;
+    recallAfterCreatedAt?: Date | null;
+    recallAfterId?: string;
+  } | null = null;
   if (isEdit) {
     const target = await prisma.message.findFirst({
-      where: { id: editMessageId as string, characterId, userId, role: "user" },
+      where: { id: editMessageId as string, ...messageScope, role: "user" },
       select: { id: true, createdAt: true, content: true },
     });
     if (!target) {
       return res.status(404).json({ error: "That message couldn't be found." });
     }
+    editTarget = target;
     const positionAmongAll =
       (await prisma.message.count({
         where: {
-          characterId,
-          userId,
+          ...messageScope,
           OR: [
             { createdAt: { lt: target.createdAt } },
             { createdAt: target.createdAt, id: { lt: target.id } },
           ],
         },
       })) + 1;
-    if (positionAmongAll <= character.summarizedThrough) {
-      return res.status(400).json({ error: "That message is too old to edit." });
+    // Compute any memory invalidation in memory now, but defer deleting
+    // trailing messages and mutating the DB until the replacement reply
+    // actually exists — so a failed provider call never wipes the user's history.
+    const editedInsideSummary = positionAmongAll <= memoryScope.summarizedThrough;
+    if (editedInsideSummary) {
+      if (memoryScope.recallAfterCreatedAt) {
+        const forgottenBeforeTarget = await prisma.message.count({
+          where: {
+            ...messageScope,
+            AND: [
+              {
+                OR: [
+                  { createdAt: { lt: target.createdAt } },
+                  { createdAt: target.createdAt, id: { lt: target.id } },
+                ],
+              },
+              {
+                OR: [
+                  { createdAt: { lt: memoryScope.recallAfterCreatedAt } },
+                  { createdAt: memoryScope.recallAfterCreatedAt, id: { lte: memoryScope.recallAfterId } },
+                ],
+              },
+            ],
+          },
+        });
+        pendingEditMemoryInvalidation = {
+          memorySummary: "",
+          summarizedThrough: Math.min(forgottenBeforeTarget, Math.max(0, positionAmongAll - 1)),
+        };
+      } else {
+        pendingEditMemoryInvalidation = {
+          memorySummary: "",
+          summarizedThrough: 0,
+          recallAfterCreatedAt: null,
+          recallAfterId: "",
+        };
+      }
+      memoryScope = { ...memoryScope, ...pendingEditMemoryInvalidation };
     }
-    await prisma.$transaction(async (tx: Prisma.TransactionClient) => {
-      await tx.$executeRaw`SELECT id FROM \`Message\` WHERE id = ${target.id} FOR UPDATE`;
-      await tx.message.deleteMany({
-        where: {
-          characterId,
-          userId,
-          OR: [
-            { createdAt: { gt: target.createdAt } },
-            { createdAt: target.createdAt, id: { gt: target.id } },
-          ],
-        },
-      });
-      await tx.message.update({ where: { id: target.id }, data: { content: editContent } });
-    });
   } else if (isRegenerate) {
     // "regenerate" covers two cases: redoing an existing reply (last message
-    // is the assistant's — mark it for replacement), or retrying a turn
-    // where every provider failed last time (last message is still the
-    // user's — nothing to replace, just try again).
+    // is the assistant's — append a fresh variant rather than overwriting
+    // the old one), or retrying a turn where every provider failed last time
+    // (last message is still the user's — nothing to replace, just try again).
     const last = await prisma.message.findFirst({
-      where: { characterId, userId },
+      where: { ...messageScope },
       orderBy: [{ createdAt: "desc" }, { id: "desc" }],
-      select: { id: true, role: true },
+      select: { id: true, role: true, content: true, variantsJson: true, activeVariant: true, conversationId: true },
     });
     if (!last) {
       return res.status(400).json({ error: "Nothing to regenerate yet." });
     }
-    if (last.role === "assistant") regenTargetId = last.id;
+    if (last.role === "assistant") {
+      regenTargetId = last.id;
+      regenTarget = last as MessageVariantCarrier & { id: string; role: string };
+    }
   } else if (userMessage) {
     if (turnId) {
       const existing = await prisma.message.findUnique({ where: { id: turnId } });
@@ -370,40 +1163,102 @@ router.post("/:characterId", asyncHandler(async (req, res) => {
           res.set("Content-Type", "text/plain; charset=utf-8");
           return res.send(completed.content);
         }
-        const latest = await prisma.message.findFirst({ where: { characterId, userId }, orderBy: [{ createdAt: "desc" }, { id: "desc" }] });
+        const latest = await prisma.message.findFirst({ where: { ...messageScope }, orderBy: [{ createdAt: "desc" }, { id: "desc" }] });
         if (latest?.id !== turnId) return res.status(409).json({ error: "The conversation has moved on. Refresh before retrying." });
       }
-      await prisma.message.upsert({ where: { id: turnId }, update: {}, create: { id: turnId, characterId, userId, role: "user", content: userMessage } });
+      await prisma.message.upsert({
+        where: { id: turnId },
+        update: {},
+        create: {
+          id: turnId,
+          characterId,
+          userId,
+          ...(conversation ? { conversationId: conversation.id } : {}),
+          role: "user",
+          content: userMessage,
+        },
+      });
     } else {
-      await prisma.message.create({ data: { characterId, userId, role: "user", content: userMessage } });
+      await prisma.message.create({
+        data: {
+          characterId,
+          userId,
+          ...(conversation ? { conversationId: conversation.id } : {}),
+          role: "user",
+          content: userMessage,
+        },
+      });
     }
+    await touchConversation(conversation?.id);
   }
 
-  // OPTIMIZATION: Fetch message history and character data in parallel
-  // Only select the fields we need (role, content, createdAt) instead of full rows
-  const allSinceSummary = await prisma.message.findMany({
-    where: { characterId, userId },
-    orderBy: [{ createdAt: "asc" }, { id: "asc" }],
-    skip: character.summarizedThrough,
-    select: { id: true, role: true, content: true, createdAt: true },
+  // All 4xx validation checks are complete: open the stream and start
+  // keep-alive immediately so slow history/provider work never sits behind an
+  // unstarted HTTP response with no keep-alive. Summarization runs strictly in
+  // the background after the reply finishes (never blocking streaming).
+  res.set({
+    "Content-Type": "text/plain; charset=utf-8",
+    "Cache-Control": "no-cache, no-transform",
+    "X-Accel-Buffering": "no",
   });
+  res.flushHeaders?.();
+
+  const stopKeepAlive = startKeepAlive(res);
+
+  // The frontend's "Stop" button aborts its fetch(), which closes this
+  // connection from the client side — surfaced here as the response closing
+  // before it finishes.
+  const stopController = new AbortController();
+  const abortOnClientDisconnect = () => {
+    if (!res.writableFinished) stopController.abort();
+  };
+  res.on("close", abortOnClientDisconnect);
+
+  // Surface the paywall downgrade before streaming starts.
+  if (downgradedFrom && engine && !stopController.signal.aborted) {
+    res.write(
+      encodeEvent({
+        type: "engine_downgrade",
+        requested: downgradedFrom,
+        used: engine.id,
+        requiredTier,
+      })
+    );
+  }
+
+  try {
+  // Fetch unsummarized message history. On an edit, build the edited view in
+  // memory (messages up to editTarget, with editContent substituted) without
+  // deleting trailing DB history yet.
+  const allSinceSummaryRaw = editTarget
+    ? await prisma.message.findMany({
+        where: {
+          ...messageScope,
+          OR: [
+            { createdAt: { lt: editTarget.createdAt } },
+            { createdAt: editTarget.createdAt, id: { lte: editTarget.id } },
+          ],
+        },
+        orderBy: [{ createdAt: "asc" }, { id: "asc" }],
+        skip: memoryScope.summarizedThrough,
+        select: { id: true, role: true, content: true, createdAt: true },
+      })
+    : await prisma.message.findMany({
+        where: { ...messageScope },
+        orderBy: [{ createdAt: "asc" }, { id: "asc" }],
+        skip: memoryScope.summarizedThrough,
+        select: { id: true, role: true, content: true, createdAt: true },
+      });
+
+  const allSinceSummary = editTarget
+    ? allSinceSummaryRaw.map((m: { id: string; role: string; content: string; createdAt: Date }) =>
+        m.id === editTarget!.id ? { ...m, content: editContent } : m
+      )
+    : allSinceSummaryRaw;
 
   const relevant = regenTargetId
     ? allSinceSummary.filter((m: { id: string }) => m.id !== regenTargetId)
     : allSinceSummary;
-  // `relevant` is everything since the last summarization fold — it's
-  // either recent enough to send verbatim, or old enough that
-  // maybeSummarize (below, after the reply streams) is about to fold it
-  // into memorySummary. Slicing straight down to recentWindow here, before
-  // that fold has actually happened, silently drops whatever sits between
-  // the two thresholds: e.g. Strawberry sends 11 messages verbatim but
-  // only summarizes once there are 18 unsummarized, so messages 12-17 back
-  // were neither shown raw nor folded into memory — just gone from the
-  // model's context. maybeSummarize keeps `relevant` naturally bounded to
-  // roughly summarizeTrigger messages in the steady state, so sending it
-  // in full closes that gap; the length check below is only a safety net
-  // for if summarization has been failing/lagging for a while, not the
-  // normal path.
   const recentHistory = relevant.length <= summarizeTrigger * 2 ? relevant : relevant.slice(-recentWindow);
 
   // Explicit mode is permission, not proof that the current scene is sexual.
@@ -418,32 +1273,13 @@ router.post("/:characterId", asyncHandler(async (req, res) => {
     sceneDirective,
   });
 
-  // Gap between the character's last reply and the user's latest message —
-  // what powers buildTimeAwarenessBlock (see its comment in providers/
-  // index.ts for why this is worth computing). Pure Date math over rows
-  // already fetched above, so this costs nothing extra: no query, no
-  // tokens unless the resulting block actually gets included. Takes the
-  // last two entries of the *full* filtered history rather than
-  // recentHistory, since a long-idle chat could in principle have a
-  // window smaller than 2 — recentWindow only trims which turns are sent
-  // verbatim, it shouldn't be able to hide the gap we're measuring.
+  // Gap between the character's last reply and the user's latest message.
   let minutesSinceLastMessage: number | undefined;
   const gapPair = relevant.slice(-2);
   if (gapPair.length === 2 && gapPair[0].role === "assistant" && gapPair[1].role === "user") {
     minutesSinceLastMessage = (gapPair[1].createdAt.getTime() - gapPair[0].createdAt.getTime()) / 60000;
   }
 
-  // OPTIMIZATION: Use cached system prompt when character hasn't changed.
-  // IMPORTANT: the key must cover every input that changes the generated
-  // text, not just the character's static fields — otherwise a stale
-  // cached prompt (missing the latest folded-in memory, or built with a
-  // different voice-notes/time-gap value) gets served for up to
-  // PROMPT_CACHE_TTL_MS. buildSystemPrompt also reads character.memorySummary
-  // and character.examples (which change as the conversation progresses via
-  // maybeSummarize), opts.voiceNotes (a per-request value), and
-  // minutesSinceLastMessage (which drives the "time gap" block, gated to
-  // >=10 minutes and rounded to minute/hour/day — bucketed the same way
-  // here so we don't fragment the cache over meaningless sub-minute noise).
   const intelligenceForCache = engine?.intelligence ?? 5;
   const timeGapBucket =
     intelligenceForCache < 6 || minutesSinceLastMessage === undefined || minutesSinceLastMessage < 10
@@ -453,15 +1289,17 @@ router.post("/:characterId", asyncHandler(async (req, res) => {
       : minutesSinceLastMessage < 60 * 24
       ? `h${Math.round(minutesSinceLastMessage / 60)}`
       : `d${Math.round(minutesSinceLastMessage / (60 * 24))}`;
+  const promptCharacter = { ...character, memorySummary: memoryScope.memorySummary };
   const promptCacheKey = createHash("sha256").update(JSON.stringify([
-    compactHazelnut ? "compact-v13-adult-scene-flex" : "standard-v12-adult-scene-flex", characterId, character.name,
+    compactHazelnut ? "compact-v14-persona-pins" : "standard-v13-persona-pins", characterId, character.name,
     character.personality, character.backstory, character.roleplayNotes, character.tagline, character.greeting,
-    character.memorySummary ?? "", character.examples ?? "", engine?.id ?? "none", explicitMode,
+    memoryScope.memorySummary ?? "", character.examples ?? "", engine?.id ?? "none", explicitMode,
     spiceLevel, roleplayStyle, voiceNotes, matureSceneActive, timeGapBucket,
+    personaCacheKey(userPersona), pinnedMemories.join("\u0001"),
   ])).digest("hex");
   let system = getCachedPrompt(promptCacheKey);
   if (!system) {
-    system = buildSystemPrompt(character, {
+    system = buildSystemPrompt(promptCharacter, {
       explicitMode,
       matureSceneActive,
       spiceLevel,
@@ -470,6 +1308,8 @@ router.post("/:characterId", asyncHandler(async (req, res) => {
       engine,
       minutesSinceLastMessage,
       deferReplyGuidance: true,
+      userPersona,
+      pinnedMemories,
     });
     setCachedPrompt(promptCacheKey, system);
   }
@@ -480,22 +1320,33 @@ router.post("/:characterId", asyncHandler(async (req, res) => {
       content: m.content,
     })),
   ];
-  // Keep identity guidance in system context. User speech remains unchanged,
-  // including during regeneration and scene continuation.
-  // Sticky per-user experiment arms (see roleplayFlags.ts). The persona
-  // reminder moves to the END of the context, where attention is strongest:
-  // the old suffix on the system message had no recency at all and was skipped
-  // on the default Plus path. A user in the control arm keeps the old behaviour.
   const arms = resolveArms(userId);
   const anchorMode = anchorPlacement();
-  const tailAnchor = arms.personaAnchor && anchorMode === "tail" ? buildRecencyAnchor(character) : "";
-  if (arms.personaAnchor && anchorMode === "system") withRecencyAnchor(chatMessages, character, "system");
-  else if (!arms.personaAnchor && !compactHazelnut) withPersonaAnchor(chatMessages, character, intelligence);
   // Fresh on every request, including engine switches and regeneration; never
   // cache turn-specific pacing inside the reusable character prompt.
   const latestUserText = [...recentHistory].reverse().find(m => m.role === "user")?.content ?? "";
   const lastIsUserTurn = relevant[relevant.length - 1]?.role === "user";
-  const replyPlan = planReply(intelligence, lastIsUserTurn ? latestUserText : "", sceneDirective, { adaptiveRhythm: arms.adaptiveRhythm });
+  const directorInput = lastIsUserTurn ? latestUserText : "";
+  const priorForHandoff = lastIsUserTurn ? relevant.slice(0, -1) : relevant;
+  const speakerHandoff = lastIsUserTurn ? detectSpeakerHandoff(directorInput, priorForHandoff, character.name) : null;
+
+  // When a supporting character has taken over while the main persona left,
+  // yield the recency anchor for this turn so it does not pull the absent
+  // persona back into the scene.
+  const tailAnchor = arms.personaAnchor && anchorMode === "tail" && !speakerHandoff?.personaAbsent
+    ? buildRecencyAnchor(character)
+    : "";
+  if (arms.personaAnchor && anchorMode === "system" && !speakerHandoff?.personaAbsent) {
+    withRecencyAnchor(chatMessages, character, "system");
+  } else if (!arms.personaAnchor && !compactHazelnut && !speakerHandoff?.personaAbsent) {
+    withPersonaAnchor(chatMessages, character, intelligence);
+  }
+
+  const recentScriptSample = recentHistory.slice(-4).map((m: { content: string }) => m.content).join("\n");
+  const replyPlan = planReply(intelligence, lastIsUserTurn ? latestUserText : "", sceneDirective, {
+    adaptiveRhythm: arms.adaptiveRhythm,
+    recentText: recentScriptSample,
+  });
   genParams.maxTokens = replyPlan.maxTokens;
   genParams.continuationMaxTokens = replyPlan.continuationMaxTokens;
   genParams.preserveStreamedLength = replyPlan.preserveStreamedLength;
@@ -503,199 +1354,251 @@ router.post("/:characterId", asyncHandler(async (req, res) => {
   genParams.minWords = replyPlan.minWords;
   genParams.maxWords = replyPlan.maxWords;
   chatMessages[0].content += `\n\n${replyPlan.instruction}`;
-  // The same envelope, restated next to the final message (see buildLengthReminder).
-  // Honors ROLEPLAY_ANCHOR_PLACEMENT=system for models that reject a later system turn.
   const tailNote = [tailAnchor, anchorMode === "tail" ? replyPlan.lengthReminder : ""].filter(Boolean).join("\n");
-  // Include this per-turn guard in Hazelnut's context budgeting, not the cached
-  // persona prompt. Keep it after recalled evidence at the provider boundary.
   const turnSteers = arms.director
     ? planTurnSteers({ history: relevant, latestUserText, characterName: character.name, sceneDirective,
-        knownFacts: [character.tagline, character.personality, character.backstory, character.greeting, character.roleplayNotes, character.memorySummary].filter(Boolean).join(" "),
+        knownFacts: [
+          character.tagline, character.personality, character.backstory, character.greeting, character.roleplayNotes,
+          memoryScope.memorySummary, userPersona.name, userPersona.gender, userPersona.pronouns, userPersona.details,
+          ...pinnedMemories,
+        ].filter(Boolean).join(" "),
         adaptiveRhythm: arms.adaptiveRhythm, actionCap: arms.actionCap })
     : [];
-  const directorInput = lastIsUserTurn ? latestUserText : "";
   const inputTurnGuard = buildAwarenessTurnGuard(relevant) +
     (lastIsUserTurn ? buildRoleplayTurnGuard(directorInput, sceneDirective) : buildRoleplayTurnGuard("", sceneDirective)) +
-    // Deterministic shape steer from the character's own recent replies
-    // (opening/closing habits, stock phrases) and the size of the user's beat.
     formatTurnSteers(turnSteers);
-  const directorTailNote = buildDirectorTailNote(directorInput, sceneDirective, character.name);
+  const directorTailNote = buildDirectorTailNote(directorInput, sceneDirective, character.name, priorForHandoff);
   if (compactHazelnut) {
     const query = buildRecallQuery(relevant, sceneDirective);
     const terms = recallTerms(query);
     let recalled: typeof relevant = [];
-    // Owner and conversation scoping are mandatory. Only already-folded older
-    // history is searched, and only meaningful query terms trigger the lookup.
-    // No provider call is used for retrieval or ranking.
-    if (terms.length && character.summarizedThrough > 0 && relevant[0]) {
-      try {
-        recalled = await prisma.message.findMany({
-          where: {
-            characterId, userId,
-            AND: [
-              {
-                OR: [
-                  { createdAt: { lt: relevant[0].createdAt } },
-                  { createdAt: relevant[0].createdAt, id: { lt: relevant[0].id } },
-                ],
-              },
-              { OR: terms.map(term => ({ content: { contains: term } })) },
-              ...(character.recallAfterCreatedAt ? [{ OR: [
-                { createdAt: { gt: character.recallAfterCreatedAt } },
-                { createdAt: character.recallAfterCreatedAt, id: { gt: character.recallAfterId } },
-              ] }] : []),
-            ],
-          },
-          orderBy: [{ createdAt: "desc" }, { id: "desc" }],
-          take: 16,
-          select: { id: true, role: true, content: true, createdAt: true },
-        });
-      } catch {
-        // Existing memory + the recent exchange remain available on a DB
-        // retrieval failure. Never fail the reply for an optional callback.
-        console.warn("[hazelnut-context] Older-history lookup unavailable.");
-      }
+    if (terms.length && memoryScope.summarizedThrough > 0 && relevant[0]) {
+      recalled = await fetchOlderHistoryRecall({
+        characterId,
+        userId,
+        conversation,
+        oldest: relevant[0],
+        terms,
+        scope: memoryScope,
+      });
     }
-    const selection = selectHazelnutContext({ history: relevant, recalled, query,
+    // Keep all unsummarized history (up to summarizeTrigger) verbatim so the
+    // premium engine never drops unsummarized turns or remembers less than free.
+    const selection = selectHazelnutContext({
+      history: relevant,
+      recalled,
+      query,
       systemTokens: estimateTokens(chatMessages[0].content + inputTurnGuard + tailNote + directorTailNote),
-      minHistoryTokens: hazelnutMinHistoryTokens() });
+      minHistoryTokens: hazelnutMinHistoryTokens(),
+      minRecentMessages: Math.min(relevant.length, summarizeTrigger),
+    });
     chatMessages = [{ role: "system", content: chatMessages[0].content + selection.memory }, ...selection.messages];
     console.log(`[hazelnut-context] ${JSON.stringify(selection.diagnostics)}`);
-  } else if (recentHistory.length < relevant.length) {
-    // If summaries lag, keep complete recent exchanges plus relevant older
-    // evidence instead of silently discarding the intervening scene/constraints.
-    const systemTokens = estimateTokens(chatMessages[0].content + inputTurnGuard + tailNote + directorTailNote);
-    const selection = selectHazelnutContext({ history: relevant,
-      query: buildRecallQuery(relevant, sceneDirective), systemTokens,
-      targetTokens: systemTokens + Math.max(1800, recentWindow * 180) });
-    chatMessages = [{ role: "system", content: chatMessages[0].content + selection.memory }, ...selection.messages];
+  } else {
+    const query = buildRecallQuery(relevant, sceneDirective);
+    const terms = recallTerms(query);
+    const shouldRecall = terms.length > 0 && memoryScope.summarizedThrough > 0 && Boolean(relevant[0]);
+    if (recentHistory.length < relevant.length || shouldRecall) {
+      const recalled = shouldRecall
+        ? await fetchOlderHistoryRecall({
+            characterId,
+            userId,
+            conversation,
+            oldest: relevant[0],
+            terms,
+            scope: memoryScope,
+          })
+        : [];
+      const systemTokens = estimateTokens(chatMessages[0].content + inputTurnGuard + tailNote + directorTailNote);
+      const selection = selectHazelnutContext({ history: relevant, recalled, query, systemTokens,
+        targetTokens: systemTokens + Math.max(1800, recentWindow * 180) });
+      chatMessages = [{ role: "system", content: chatMessages[0].content + selection.memory }, ...selection.messages];
+    }
   }
 
   chatMessages[0].content += inputTurnGuard;
-  // Inserted only after the context budget has rebuilt chatMessages above,
-  // otherwise the rebuild would silently drop it.
   if (tailNote) insertTailSystemMessage(chatMessages, tailNote);
-  // The narrator/scene-director note is the last instruction before the final
-  // message, so persona/length and existing turn-shaping features stay intact.
   if (directorTailNote) {
-    // Honour the existing strict-template fallback for models that reject
-    // additional system turns; normal configurations keep the director last.
     if (anchorMode === "system") chatMessages[0].content += `\n\n${directorTailNote}`;
     else insertDirectorNote(chatMessages, directorTailNote);
   }
-  // Label input only at the provider boundary; saved messages remain original.
   chatMessages = chatMessages.map(m => m.role === "user"
     ? { ...m, content: formatRoleplayInput(m.content) } : m);
 
-  res.set({
-    "Content-Type": "text/plain; charset=utf-8",
-    "Cache-Control": "no-cache, no-transform",
-    "X-Accel-Buffering": "no",
-  });
+  // If the user explicitly asked the character to repeat/say something again,
+  // disable cross-reply repeat stripping so the requested repeat isn't deleted.
+  const repeatRequested = lastIsUserTurn && isRepeatRequest(latestUserText);
+  const recentAssistantReplies = repeatRequested
+    ? []
+    : recentHistory
+        .filter((m: { role: string; content: string }) => m.role === "assistant")
+        .slice(-6)
+        .map((m: { content: string }) => m.content);
+  let rawSeen = "";
+  const createStreamCleaner = () =>
+    new ReplyStreamCleaner({
+      intelligence,
+      recentAssistant: recentAssistantReplies,
+      characterName: character.name,
+      maxWords: replyPlan.maxWords,
+      onDelta: chunk => {
+        if (!stopController.signal.aborted && !res.writableEnded) res.write(chunk);
+      },
+    });
+  let streamCleaner = createStreamCleaner();
 
-  // OPTIMIZATION: Start SSE keep-alive to prevent proxy timeout
-  // Proxies (nginx, Render, Cloudflare) often close idle connections after 30-60s.
-  // If a provider is slow to respond, periodic keep-alive comments prevent disconnection.
-  const stopKeepAlive = startKeepAlive(res);
-
-  // Surface the paywall downgrade to the client (unlike provider failover
-  // above, this one names names on purpose — it's the hook for an upgrade
-  // prompt, not something to hide). Sent before streaming starts so the
-  // frontend can show "this reply is using {engine.id}, upgrade for
-  // {downgradedFrom}" alongside the reply rather than after the fact.
-  if (downgradedFrom && engine) {
-    res.write(
-      encodeEvent({
-        type: "engine_downgrade",
-        requested: downgradedFrom,
-        used: engine.id,
-        requiredTier,
-      })
-    );
-  }
-
-  // The frontend's "Stop" button aborts its fetch(), which closes this
-  // connection from the client side — surfaced here as the request stream
-  // closing early. Wiring that into an AbortSignal lets the fallback chain
-  // stop paying for tokens nobody will see, while still keeping (and
-  // saving) whatever text had already streamed out.
-  const stopController = new AbortController();
-  // IncomingMessage("close") is tied to completion of the request body in
-  // modern Node, so it can fire before the streaming response finishes.
-  // Watch the response instead so a healthy POST isn't mistaken for a client
-  // disconnect. A true client abort closes the response before it is finished.
-  const abortOnClientDisconnect = () => {
-    if (!res.writableFinished) stopController.abort();
-  };
-  res.on("close", abortOnClientDisconnect);
-
-  // NOTE: no request-level hard timeout here on purpose. streamChatWithFallback
-  // already has a much better mechanism for a stuck/slow provider: each
-  // candidate has its own tuned timeoutMs (see providers/index.ts and
-  // openaiCompatible.ts) covering time-to-first-token and mid-stream stalls,
-  // and a circuit breaker that opens after repeated timeouts so a bad
-  // provider gets skipped on future requests too. A single global timer
-  // sharing stopController with the client's own Stop-button abort would
-  // undo that: once it fires, streamChatWithFallback sees the same signal
-  // as aborted and gives up on the ENTIRE chain immediately — it doesn't
-  // move on to the next candidate, it just kills the request. With several
-  // providers chained (Groq x4, NVIDIA x3, SambaNova x2, Cloudflare...),
-  // that meant a slow-but-not-dead provider partway through the chain could
-  // cause the whole reply to fail instead of falling through to the next
-  // one, and the user waited the full ceiling for nothing. The per-provider
-  // timeouts already fail fast on their own.
-
-  try {
-    // Do not truncate at action or sentence counts. Provider termination
-    // metadata drives bounded recovery; punctuation is not a completion test.
-    const { text: fullText, provider, finishReason } = await withTokenAccounting(engine?.id ?? "manual", "reply", () => streamChatWithFallback(
+    const { text: fullText, provider, finishReason, telemetry: providerTelemetry } = await withTokenAccounting(engine?.id ?? "manual", "reply", () => streamChatWithFallback(
       chatMessages,
-      chunk => { if (!stopController.signal.aborted) res.write(chunk); },
-      () => res.write(encodeEvent({ type: "failover" })),
+      chunk => {
+        rawSeen += chunk;
+        streamCleaner.push(chunk);
+      },
+      () => {
+        // Reset cleaner & raw buffer on failover so aborted partial chunks
+        // from the failed provider never leak into the replacement reply.
+        rawSeen = "";
+        streamCleaner = createStreamCleaner();
+        if (!stopController.signal.aborted && !res.writableEnded) {
+          res.write(encodeEvent({ type: "failover" }));
+        }
+      },
       stopController.signal,
       genParams
     ));
 
-    if (fullText.trim().length > 0) {
-      const recentAssistantReplies = recentHistory
-        .filter((m: { role: string; content: string }) => m.role === "assistant")
-        .slice(-6)
-        .map((m: { content: string }) => m.content);
-      const finalText = cleanAssistantResponse(fullText.trim(), intelligence, recentAssistantReplies, character.name);
-      // NOTE: the save must complete BEFORE we count messages for the
-      // relationship level — they are not independent, so this cannot be
-      // parallelized with Promise.all without racing the count against the
-      // create() and occasionally reporting a stale (one message short)
-      // level. reportRelationshipLevel already parallelizes its own two
-      // independent reads internally, so we don't lose that benefit.
-      // Replace a regenerated reply in place: failures cannot delete the old reply.
-      if (regenTargetId) {
-        await prisma.message.update({ where: { id: regenTargetId }, data: { content: finalText } });
-      } else if (turnId) {
-        await prisma.message.upsert({ where: { id: `${turnId}-reply` }, update: { content: finalText }, create: { id: `${turnId}-reply`, characterId, userId, role: "assistant", content: finalText } });
-      } else {
-        await prisma.message.create({ data: { characterId, userId, role: "assistant", content: finalText } });
-      }
+    if (!rawSeen && fullText.trim()) {
+      streamCleaner.push(fullText.trim());
+    } else if (rawSeen && fullText.startsWith(rawSeen) && fullText.length > rawSeen.length) {
+      streamCleaner.push(fullText.slice(rawSeen.length));
+    }
+    const finalText = streamCleaner.finish();
 
-      // One content-free, pseudonymous record per reply for the A/B and drift
-      // analysis (see replyTelemetry.ts). A regeneration replaces an earlier
-      // reply for the same turn, so it is not counted a second time.
+    if (finalText.trim().length > 0) {
+      if (isEdit && editTarget) {
+        // Atomically apply the user edit, delete trailing history, update any
+        // invalidated memory cursor, and save the new reply only now that the
+        // new reply actually exists.
+        await prisma.$transaction(async (tx: Prisma.TransactionClient) => {
+          if (typeof (tx as any).$executeRaw === "function") {
+            try {
+              await tx.$executeRaw`SELECT id FROM \`Message\` WHERE id = ${editTarget!.id} FOR UPDATE`;
+            } catch {
+              // Non-SQL test doubles may not support FOR UPDATE.
+            }
+          }
+          await tx.message.deleteMany({
+            where: {
+              ...messageScope,
+              OR: [
+                { createdAt: { gt: editTarget!.createdAt } },
+                { createdAt: editTarget!.createdAt, id: { gt: editTarget!.id } },
+              ],
+            },
+          });
+          await tx.message.update({ where: { id: editTarget!.id }, data: { content: editContent } });
+          if (pendingEditMemoryInvalidation) {
+            if (conversation) {
+              const conv = (tx as any).conversation;
+              if (conv && typeof conv.update === "function") {
+                await conv.update({ where: { id: conversation.id }, data: pendingEditMemoryInvalidation });
+              }
+            } else {
+              await tx.character.update({ where: { id: characterId }, data: pendingEditMemoryInvalidation });
+            }
+          }
+          await tx.message.create({
+            data: {
+              characterId,
+              userId,
+              ...(conversation ? { conversationId: conversation.id } : {}),
+              role: "assistant",
+              content: finalText,
+            },
+          });
+        });
+      } else if (regenTargetId) {
+        if (regenTarget) {
+          const appended = withAppendedVariant(regenTarget, finalText);
+          await prisma.message.update({
+            where: { id: regenTargetId },
+            data: {
+              content: finalText,
+              variantsJson: JSON.stringify(appended.variants),
+              activeVariant: appended.index,
+            },
+          });
+          regenVariantsEvent = {
+            count: appended.variants.length,
+            activeVariant: appended.index,
+            messageId: regenTargetId,
+          };
+        } else {
+          await prisma.message.update({ where: { id: regenTargetId }, data: { content: finalText } });
+        }
+      } else if (turnId) {
+        await prisma.message.upsert({
+          where: { id: `${turnId}-reply` },
+          update: { content: finalText, ...(conversation ? { conversationId: conversation.id } : {}) },
+          create: {
+            id: `${turnId}-reply`,
+            characterId,
+            userId,
+            ...(conversation ? { conversationId: conversation.id } : {}),
+            role: "assistant",
+            content: finalText,
+          },
+        });
+      } else {
+        await prisma.message.create({
+          data: {
+            characterId,
+            userId,
+            ...(conversation ? { conversationId: conversation.id } : {}),
+            role: "assistant",
+            content: finalText,
+          },
+        });
+      }
+      await touchConversation(conversation?.id);
+
       if (!regenTargetId && !stopController.signal.aborted) {
         logReplyTelemetry({
           userId, characterId, engineId: engine?.id ?? "none", intelligence, arms,
           beat: replyPlan.beat, steerIds: turnSteers.map(s => s.id),
-          turn: (character.summarizedThrough ?? 0) + relevant.length, reply: finalText,
+          turn: (memoryScope.summarizedThrough ?? 0) + relevant.length, reply: finalText,
+          providerTelemetry,
         });
       }
 
       if (!stopController.signal.aborted) {
-        // The authoritative saved text also reconciles light format cleanup.
         res.write(encodeEvent({ type: "reply_final", text: finalText }));
+        if (regenVariantsEvent) res.write(encodeEvent({ type: "variants", ...regenVariantsEvent }));
         if (finishReason && finishReason !== "stop" && finishReason !== "cancelled") {
           res.write(encodeEvent({ type: "reply_incomplete", message: "This reply may be unfinished. Use Continue to finish it, or Regenerate to try again." }));
         }
-        const relLevel = await reportRelationshipLevel(characterId, userId, explicitMode);
+        // Relationship lookup is non-critical metadata; never turn a saved
+        // reply into a "reply failed" fatal error if this read fails.
+        try {
+          const relLevel = await reportRelationshipLevel(characterId, userId, explicitMode, conversation);
+          res.write(encodeEvent({ type: "relationship", level: relLevel }));
+        } catch (relationshipError) {
+          console.error("[chat] Could not refresh relationship after reply", relationshipError);
+        }
+      }
+    } else if (!stopController.signal.aborted) {
+      // Never end silently with a blank bubble when cleanup leaves nothing.
+      console.warn("[chat] reply cleaned down to empty", JSON.stringify({
+        characterId,
+        conversationId: conversation?.id ?? null,
+        provider,
+        rawLength: fullText.length,
+      }));
+      res.write(encodeEvent({ type: "fatal", message: userFacingError("replyUnavailable") }));
+      try {
+        const relLevel = await reportRelationshipLevel(characterId, userId, explicitMode, conversation);
         res.write(encodeEvent({ type: "relationship", level: relLevel }));
+      } catch (relationshipError) {
+        console.error("[chat] Could not refresh relationship after empty reply", relationshipError);
       }
     }
     console.log(
@@ -703,26 +1606,22 @@ router.post("/:characterId", asyncHandler(async (req, res) => {
         ? `[chat] reply stopped by client mid-stream (via ${provider})`
         : `[chat] reply generated via ${provider}`
     );
-    // Stop keep-alive timer
     stopKeepAlive();
-    // If the client already disconnected, res.write/res.end below are
-    // harmless no-ops — the assistant text above is already saved.
     res.end();
 
-    // Fire-and-forget: fold older messages into the running memory summary
-    // once the unsummarized window gets long.
-    maybeSummarize(characterId, userId, intelligence, recentWindow, summarizeTrigger).catch((err) => console.error("summarize failed", err));
+    // Fold older messages into the running memory summary strictly in the
+    // background after streaming ends, with one background retry on failure.
+    if (finalText.trim().length > 0) {
+      scheduleBackgroundSummarize(characterId, userId, intelligence, recentWindow, summarizeTrigger, conversation?.id ?? null);
+    }
   } catch (err) {
     console.error(err);
     if (!stopController.signal.aborted) {
       res.write(
-        encodeEvent({ type: "fatal", message: "Every configured provider failed to respond. Please try again shortly." })
+        encodeEvent({ type: "fatal", message: userFacingError("replyUnavailable") })
       );
-      // Even on a failed generation, the user's own message (and any edit's
-      // deletion of trailing messages) above already changed the persisted
-      // count — keep the client's bar in sync either way.
       try {
-        res.write(encodeEvent({ type: "relationship", level: await reportRelationshipLevel(characterId, userId, explicitMode) }));
+        res.write(encodeEvent({ type: "relationship", level: await reportRelationshipLevel(characterId, userId, explicitMode, conversation) }));
       } catch (relationshipError) {
         console.error("Could not refresh relationship after a failed turn", relationshipError);
       }
@@ -733,8 +1632,701 @@ router.post("/:characterId", asyncHandler(async (req, res) => {
     res.off("close", abortOnClientDisconnect);
   }
   } finally {
-    activeGenerations.delete(characterId);
+    activeGenerations.delete(lockKey);
   }
+}));
+
+// ---------------------------------------------------------------------------
+// Conversation threads: list, create (fresh independent story), rename, delete.
+// ---------------------------------------------------------------------------
+router.get("/:characterId/conversations", asyncHandler(async (req, res) => {
+  const userId = await getCurrentUserId(req);
+  if (!userId) return res.status(401).json({ error: "Not signed in." });
+  const { characterId } = req.params;
+  const character = await prisma.character.findUnique({ where: { id: characterId } });
+  if (!character || character.ownerId !== userId) {
+    return res.status(404).json({ error: "Character not found." });
+  }
+  const conversations = await listConversations(characterId, userId);
+  return res.json({ conversations });
+}));
+
+router.post("/:characterId/conversations", asyncHandler(async (req, res) => {
+  const userId = await getCurrentUserId(req);
+  if (!userId) return res.status(401).json({ error: "Not signed in." });
+  const { characterId } = req.params;
+  const character = await prisma.character.findUnique({ where: { id: characterId } });
+  if (!character || character.ownerId !== userId) {
+    return res.status(404).json({ error: "Character not found." });
+  }
+  if (!conversationDelegate()) {
+    return res.status(503).json({ error: "Stories aren't available right now. Please try again shortly." });
+  }
+  // Migrate legacy single-thread data into a default story first so it is
+  // never orphaned. A truly fresh character gets no hidden default: the new
+  // story the caller asked for becomes the first one.
+  await migrateLegacyIntoDefaultIfNeeded(characterId, userId, character);
+  const conversation = await createFreshConversation(characterId, userId, req.body?.title ?? req.body?.name);
+  if (!conversation) {
+    return res.status(503).json({ error: "Couldn't start a new story right now. Please try again shortly." });
+  }
+  const conversations = await listConversations(characterId, userId);
+  return res.json({ conversation, conversations });
+}));
+
+const updateConversationHandler = asyncHandler(async (req, res) => {
+  const userId = await getCurrentUserId(req);
+  if (!userId) return res.status(401).json({ error: "Not signed in." });
+  const { characterId, conversationId } = req.params;
+  const character = await prisma.character.findUnique({ where: { id: characterId } });
+  if (!character || character.ownerId !== userId) {
+    return res.status(404).json({ error: "Character not found." });
+  }
+  const conversation = await getConversationForUser(characterId, userId, conversationId);
+  if (!conversation) return res.status(404).json({ error: "Conversation not found." });
+  const delegate = conversationDelegate();
+  if (!delegate || typeof delegate.update !== "function") {
+    return res.status(503).json({ error: "Stories aren't available right now. Please try again shortly." });
+  }
+  const body = req.body ?? {};
+  const data: Record<string, unknown> = {};
+  if (body.title !== undefined) {
+    const title = typeof body.title === "string" ? body.title.trim().slice(0, 120) : "";
+    if (!title) return res.status(400).json({ error: "Title can't be empty." });
+    data.title = title;
+  }
+  if (body.memorySummary !== undefined) {
+    if (typeof body.memorySummary !== "string") {
+      return res.status(400).json({ error: "memorySummary must be a string." });
+    }
+    data.memorySummary = body.memorySummary.trim().slice(0, 8000);
+  }
+  if (Object.keys(data).length === 0) {
+    return res.status(400).json({ error: "Nothing to update." });
+  }
+  // Renaming is metadata only and always free. Editing the running memory
+  // summary touches the same history pipeline, so only that thread is locked.
+  const touchesMemorySummary = Object.prototype.hasOwnProperty.call(data, "memorySummary");
+  const lockKey = conversationLockKey(characterId, conversation.id);
+  if (touchesMemorySummary && conversationThreadBusy(characterId, conversation.id)) {
+    return res.status(409).json({ error: "Conversation is updating. Please try again shortly." });
+  }
+  if (touchesMemorySummary) activeGenerations.add(lockKey);
+  try {
+    const updated = await delegate.update({ where: { id: conversation.id }, data });
+    return res.json({ conversation: updated ?? { ...conversation, ...data } });
+  } finally {
+    if (touchesMemorySummary) activeGenerations.delete(lockKey);
+  }
+});
+router.patch("/:characterId/conversations/:conversationId", updateConversationHandler);
+router.put("/:characterId/conversations/:conversationId", updateConversationHandler);
+
+router.delete("/:characterId/conversations/:conversationId", asyncHandler(async (req, res) => {
+  const userId = await getCurrentUserId(req);
+  if (!userId) return res.status(401).json({ error: "Not signed in." });
+  const { characterId, conversationId } = req.params;
+  const character = await prisma.character.findUnique({ where: { id: characterId } });
+  if (!character || character.ownerId !== userId) {
+    return res.status(404).json({ error: "Character not found." });
+  }
+  const conversation = await getConversationForUser(characterId, userId, conversationId);
+  if (!conversation) return res.status(404).json({ error: "Conversation not found." });
+  const delegate = conversationDelegate();
+  if (!delegate || typeof delegate.delete !== "function") {
+    return res.status(503).json({ error: "Stories aren't available right now. Please try again shortly." });
+  }
+  if (conversationThreadBusy(characterId, conversation.id)) {
+    return res.status(409).json({ error: "Conversation is updating. Please try again shortly." });
+  }
+  const lockKey = conversationLockKey(characterId, conversation.id);
+  activeGenerations.add(lockKey);
+  try {
+    await prisma.$transaction(async tx => {
+      await tx.message.deleteMany({ where: { characterId, userId, conversationId: conversation.id } });
+      const pins = (tx as any).pinnedMemory;
+      if (pins && typeof pins.deleteMany === "function") {
+        await pins.deleteMany({ where: { characterId, userId, conversationId: conversation.id } });
+      }
+      const conv = (tx as any).conversation;
+      if (conv && typeof conv.delete === "function") {
+        await conv.delete({ where: { id: conversation.id } });
+      } else {
+        await delegate.delete({ where: { id: conversation.id } });
+      }
+    });
+    const conversations = await listConversations(characterId, userId);
+    return res.json({ ok: true, deletedConversationId: conversation.id, conversations });
+  } finally { activeGenerations.delete(lockKey); }
+}));
+
+// ---------------------------------------------------------------------------
+// Saved-chats compatibility aliases over conversation threads. The active
+// conversation is the most recently updated one; the rest are "parked" chats.
+// ---------------------------------------------------------------------------
+router.get("/:characterId/chats", asyncHandler(async (req, res) => {
+  const userId = await getCurrentUserId(req);
+  if (!userId) return res.status(401).json({ error: "Not signed in." });
+  const { characterId } = req.params;
+  const character = await prisma.character.findUnique({ where: { id: characterId } });
+  if (!character || character.ownerId !== userId) {
+    return res.status(404).json({ error: "Character not found." });
+  }
+  const conversations = await listConversations(characterId, userId);
+  const parked = conversations.slice(1);
+  const chats: Array<{ id: string; title: string; messageCount: number; createdAt: Date | string }> = [];
+  for (const conversation of parked) {
+    let messageCount = 0;
+    if (typeof (prisma.message as any)?.count === "function") {
+      try {
+        messageCount = await prisma.message.count({
+          where: { characterId, userId, conversationId: conversation.id },
+        });
+      } catch {
+        messageCount = 0;
+      }
+    }
+    if (messageCount <= 0) continue;
+    let title = typeof conversation.title === "string" ? conversation.title.trim() : "";
+    if (!title || title === "New story") {
+      let firstContent = "";
+      try {
+        const first = await prisma.message.findFirst({
+          where: { characterId, userId, conversationId: conversation.id, role: "user" },
+          orderBy: [{ createdAt: "asc" }, { id: "asc" }],
+          select: { content: true },
+        });
+        firstContent = typeof first?.content === "string" ? first.content : "";
+      } catch {
+        firstContent = "";
+      }
+      const derived = firstContent.replace(/\s+/g, " ").trim().slice(0, 60);
+      if (derived) title = derived;
+    }
+    if (!title) title = "New story";
+    chats.push({
+      id: conversation.id,
+      title,
+      messageCount,
+      createdAt: conversation.createdAt ?? conversation.updatedAt ?? new Date(0),
+    });
+  }
+  return res.json({ chats });
+}));
+
+router.post("/:characterId/chats", asyncHandler(async (req, res) => {
+  const userId = await getCurrentUserId(req);
+  if (!userId) return res.status(401).json({ error: "Not signed in." });
+  const { characterId } = req.params;
+  const character = await prisma.character.findUnique({ where: { id: characterId } });
+  if (!character || character.ownerId !== userId) {
+    return res.status(404).json({ error: "Character not found." });
+  }
+  if (!conversationDelegate()) {
+    return res.status(503).json({ error: "Stories aren't available right now. Please try again shortly." });
+  }
+  await migrateLegacyIntoDefaultIfNeeded(characterId, userId, character);
+  const existing = await listConversations(characterId, userId);
+  const active = existing[0] ?? null;
+  if (active) {
+    let activeMessages = 0;
+    if (typeof (prisma.message as any)?.count === "function") {
+      try {
+        activeMessages = await prisma.message.count({ where: { characterId, userId, conversationId: active.id } });
+      } catch {
+        activeMessages = 0;
+      }
+    }
+    const hasActiveMemory = Boolean(
+      (active.memorySummary ?? "").trim() ||
+      (Number.isInteger(active.summarizedThrough) && active.summarizedThrough > 0) ||
+      (active.recallAfterCreatedAt && active.recallAfterId)
+    );
+    // The active story is already a clean, empty chat; don't stack another.
+    if (activeMessages === 0 && !hasActiveMemory) {
+      return res.json({ ok: true });
+    }
+  }
+  const created = await createFreshConversation(characterId, userId, undefined);
+  if (!created) {
+    return res.status(503).json({ error: "Couldn't start a new story right now. Please try again shortly." });
+  }
+  return res.json({ ok: true });
+}));
+
+router.post("/:characterId/chats/:chatId/open", asyncHandler(async (req, res) => {
+  const userId = await getCurrentUserId(req);
+  if (!userId) return res.status(401).json({ error: "Not signed in." });
+  const { characterId, chatId } = req.params;
+  const character = await prisma.character.findUnique({ where: { id: characterId } });
+  if (!character || character.ownerId !== userId) {
+    return res.status(404).json({ error: "Character not found." });
+  }
+  const conversation = await getConversationForUser(characterId, userId, chatId);
+  if (!conversation) return res.status(404).json({ error: "Saved chat not found." });
+  await touchConversation(conversation.id);
+  return res.json({ ok: true });
+}));
+
+router.delete("/:characterId/chats/:chatId", asyncHandler(async (req, res) => {
+  const userId = await getCurrentUserId(req);
+  if (!userId) return res.status(401).json({ error: "Not signed in." });
+  const { characterId, chatId } = req.params;
+  const character = await prisma.character.findUnique({ where: { id: characterId } });
+  if (!character || character.ownerId !== userId) {
+    return res.status(404).json({ error: "Character not found." });
+  }
+  if (conversationThreadBusy(characterId, chatId)) {
+    return res.status(409).json({ error: "Conversation is updating. Please try again shortly." });
+  }
+  const delegate = conversationDelegate();
+  if (delegate) {
+    const conversation = await getConversationForUser(characterId, userId, chatId);
+    const lockKey = conversationLockKey(characterId, chatId);
+    activeGenerations.add(lockKey);
+    try {
+      await prisma.$transaction(async tx => {
+        await tx.message.deleteMany({ where: { characterId, userId, conversationId: chatId } });
+        const pins = (tx as any).pinnedMemory;
+        if (pins && typeof pins.deleteMany === "function") {
+          await pins.deleteMany({ where: { characterId, userId, conversationId: chatId } });
+        }
+        const conv = (tx as any).conversation;
+        if (conv && typeof conv.deleteMany === "function") {
+          await conv.deleteMany({ where: { id: chatId, characterId, userId } });
+        } else if (conv && typeof conv.delete === "function" && conversation) {
+          await conv.delete({ where: { id: conversation.id } });
+        }
+      });
+    } finally {
+      activeGenerations.delete(lockKey);
+    }
+  }
+  return res.json({ ok: true });
+}));
+
+// ---------------------------------------------------------------------------
+// Message variants: swipe between regenerated/edited versions, and edit an
+// assistant reply while preserving the previous wording as another variant.
+// ---------------------------------------------------------------------------
+function parseSwipeTarget(body: any, current: number, count: number): { index?: number; error?: string } {
+  const rawIndex = body?.index ?? body?.variantIndex ?? body?.activeVariant;
+  let numeric: number | null = null;
+  if (typeof rawIndex === "number" && Number.isFinite(rawIndex)) numeric = Math.trunc(rawIndex);
+  else if (typeof rawIndex === "string" && /^-?\d+$/.test(rawIndex.trim())) numeric = Number(rawIndex.trim());
+  if (numeric !== null) {
+    if (numeric < 0 || numeric >= count) return { error: "That version doesn't exist." };
+    return { index: numeric };
+  }
+  const direction = typeof body?.direction === "string" ? body.direction.trim().toLowerCase() : "";
+  let delta: number;
+  if (direction === "prev" || direction === "previous" || direction === "left" || direction === "back") delta = -1;
+  else if (direction === "next" || direction === "right" || direction === "forward") delta = 1;
+  else if (typeof body?.delta === "number" && Number.isFinite(body.delta)) delta = Math.trunc(body.delta);
+  else delta = 1;
+  return { index: ((current + delta) % count + count) % count };
+}
+
+async function invalidateSummaryOnMessageChange(
+  tx: any,
+  options: {
+    characterId: string;
+    userId: string;
+    conversation: ConversationRow | null;
+    scope: MemoryScope;
+    scopedWhere: { characterId: string; userId: string; conversationId?: string };
+    messageId: string;
+    messageCreatedAt: Date;
+    positionAmongAll: number;
+    action: "delete" | "mutate";
+  }
+): Promise<void> {
+  const { characterId, conversation, scope, scopedWhere, messageId, messageCreatedAt, positionAmongAll, action } = options;
+  if (positionAmongAll > scope.summarizedThrough) return;
+
+  const atOrBeforeForget = Boolean(
+    scope.recallAfterCreatedAt &&
+    (messageCreatedAt.getTime() < scope.recallAfterCreatedAt.getTime() ||
+      (messageCreatedAt.getTime() === scope.recallAfterCreatedAt.getTime() && messageId <= scope.recallAfterId))
+  );
+
+  let updateData: { memorySummary?: string; summarizedThrough: number } | null = null;
+  if (atOrBeforeForget) {
+    if (action === "delete") {
+      updateData = { summarizedThrough: Math.max(0, scope.summarizedThrough - 1) };
+    }
+  } else {
+    let rewindCursor = 0;
+    if (scope.recallAfterCreatedAt) {
+      rewindCursor = await tx.message.count({
+        where: {
+          ...scopedWhere,
+          OR: [
+            { createdAt: { lt: scope.recallAfterCreatedAt } },
+            { createdAt: scope.recallAfterCreatedAt, id: { lte: scope.recallAfterId } },
+          ],
+        },
+      });
+    }
+    updateData = { memorySummary: "", summarizedThrough: rewindCursor };
+  }
+
+  if (!updateData) return;
+  if (conversation) {
+    const conv = tx.conversation;
+    if (conv && typeof conv.update === "function") {
+      await conv.update({ where: { id: conversation.id }, data: updateData });
+    }
+  } else {
+    await tx.character.update({ where: { id: characterId }, data: updateData });
+  }
+}
+
+router.post("/:characterId/messages/:messageId/swipe", asyncHandler(async (req, res) => {
+  const userId = await getCurrentUserId(req);
+  if (!userId) return res.status(401).json({ error: "Not signed in." });
+  const { characterId, messageId } = req.params;
+  const character = await prisma.character.findUnique({ where: { id: characterId } });
+  if (!character || character.ownerId !== userId) {
+    return res.status(404).json({ error: "Character not found." });
+  }
+  const message = await prisma.message.findFirst({
+    where: { id: messageId, characterId, userId },
+    select: { id: true, role: true, content: true, createdAt: true, variantsJson: true, activeVariant: true, conversationId: true },
+  });
+  if (!message) return res.status(404).json({ error: "Message not found." });
+  const messageConversationId = typeof (message as any).conversationId === "string" && (message as any).conversationId
+    ? (message as any).conversationId as string
+    : null;
+  if (conversationThreadBusy(characterId, messageConversationId)) {
+    return res.status(409).json({ error: "Conversation is updating. Please try again shortly." });
+  }
+  const variants = messageVariants(message as any);
+  if (variants.length < 2) {
+    return res.status(400).json({ error: "There are no other versions to swipe to." });
+  }
+  const current = activeVariantFor(message as any, variants);
+  const target = parseSwipeTarget(req.body ?? {}, current, variants.length);
+  if (target.error || target.index === undefined) {
+    return res.status(400).json({ error: target.error ?? "That version doesn't exist." });
+  }
+  const activeVariant = target.index;
+  const content = variants[activeVariant];
+  const lockKey = conversationLockKey(characterId, messageConversationId);
+  activeGenerations.add(lockKey);
+  let updated: any;
+  try {
+    const conversation = messageConversationId
+      ? await getConversationForUser(characterId, userId, messageConversationId)
+      : null;
+    const scope = memoryScopeFor(character, conversation);
+    const scopedWhere = messageConversationId
+      ? { characterId, userId, conversationId: messageConversationId }
+      : messageScopeWhere(characterId, userId, conversation);
+    const contentChanged = content !== message.content;
+    const positionAmongAll = contentChanged && scope.summarizedThrough > 0
+      ? (await prisma.message.count({
+          where: {
+            ...scopedWhere,
+            OR: [
+              { createdAt: { lt: message.createdAt } },
+              { createdAt: message.createdAt, id: { lt: message.id } },
+            ],
+          },
+        })) + 1
+      : Number.MAX_SAFE_INTEGER;
+
+    updated = await prisma.$transaction(async tx => {
+      const row = await tx.message.update({
+        where: { id: messageId },
+        data: { content, activeVariant },
+      });
+      if (contentChanged) {
+        await invalidateSummaryOnMessageChange(tx, {
+          characterId,
+          userId,
+          conversation,
+          scope,
+          scopedWhere,
+          messageId: message.id,
+          messageCreatedAt: message.createdAt,
+          positionAmongAll,
+          action: "mutate",
+        });
+      }
+      return row;
+    });
+  } finally {
+    activeGenerations.delete(lockKey);
+  }
+  const stored = {
+    ...(message as any),
+    ...(updated && typeof updated === "object" ? updated : {}),
+    content,
+    variantsJson: JSON.stringify(variants),
+    activeVariant,
+  };
+  return res.json({
+    ok: true,
+    message: serializeMessage(stored),
+    id: messageId,
+    content,
+    activeVariant,
+    variantCount: variants.length,
+    variants,
+  });
+}));
+
+const editAssistantMessageHandler = asyncHandler(async (req, res) => {
+  const userId = await getCurrentUserId(req);
+  if (!userId) return res.status(401).json({ error: "Not signed in." });
+  const { characterId, messageId } = req.params;
+  const character = await prisma.character.findUnique({ where: { id: characterId } });
+  if (!character || character.ownerId !== userId) {
+    return res.status(404).json({ error: "Character not found." });
+  }
+  const message = await prisma.message.findFirst({
+    where: { id: messageId, characterId, userId },
+    select: { id: true, role: true, content: true, createdAt: true, variantsJson: true, activeVariant: true, conversationId: true },
+  });
+  if (!message) return res.status(404).json({ error: "Message not found." });
+  const messageConversationId = typeof (message as any).conversationId === "string" && (message as any).conversationId
+    ? (message as any).conversationId as string
+    : null;
+  if (conversationThreadBusy(characterId, messageConversationId)) {
+    return res.status(409).json({ error: "Conversation is updating. Please try again shortly." });
+  }
+  if (message.role !== "assistant") {
+    return res.status(400).json({ error: "Only replies can be edited here." });
+  }
+  const body = req.body ?? {};
+  const currentVariants = messageVariants(message as any);
+  const currentIndex = activeVariantFor(message as any, currentVariants);
+  const wantsVariant = body.variant !== undefined;
+  let variants: string[];
+  let activeVariant: number;
+  let content: string;
+  if (wantsVariant) {
+    const requested = typeof body.variant === "number"
+      ? (Number.isInteger(body.variant) ? body.variant : NaN)
+      : (typeof body.variant === "string" && /^-?\d+$/.test(body.variant.trim())
+        ? Number(body.variant.trim())
+        : NaN);
+    if (!Number.isInteger(requested) || requested < 0 || requested >= currentVariants.length) {
+      return res.status(400).json({ error: "That version doesn't exist." });
+    }
+    variants = currentVariants;
+    activeVariant = requested;
+    content = variants[activeVariant];
+  } else {
+    const rawContent = body.content !== undefined ? body.content : body.text;
+    const newContent = typeof rawContent === "string" ? rawContent.trim().slice(0, MAX_MESSAGE_LENGTH) : "";
+    if (!newContent) return res.status(400).json({ error: "Message can't be empty." });
+    const appended = withAppendedVariant(message as any, newContent);
+    variants = appended.variants;
+    activeVariant = appended.index;
+    content = variants[activeVariant] ?? newContent;
+  }
+  const needsWrite = content !== message.content || activeVariant !== currentIndex || variants.length !== currentVariants.length;
+  if (needsWrite) {
+    const lockKey = conversationLockKey(characterId, messageConversationId);
+    activeGenerations.add(lockKey);
+    try {
+      const conversation = messageConversationId
+        ? await getConversationForUser(characterId, userId, messageConversationId)
+        : null;
+      const scope = memoryScopeFor(character, conversation);
+      const scopedWhere = messageConversationId
+        ? { characterId, userId, conversationId: messageConversationId }
+        : messageScopeWhere(characterId, userId, conversation);
+      const contentChanged = content !== message.content;
+      const positionAmongAll = contentChanged && scope.summarizedThrough > 0
+        ? (await prisma.message.count({
+            where: {
+              ...scopedWhere,
+              OR: [
+                { createdAt: { lt: message.createdAt } },
+                { createdAt: message.createdAt, id: { lt: message.id } },
+              ],
+            },
+          })) + 1
+        : Number.MAX_SAFE_INTEGER;
+
+      await prisma.$transaction(async tx => {
+        await tx.message.update({
+          where: { id: messageId },
+          data: { content, variantsJson: JSON.stringify(variants), activeVariant },
+        });
+        if (contentChanged) {
+          await invalidateSummaryOnMessageChange(tx, {
+            characterId,
+            userId,
+            conversation,
+            scope,
+            scopedWhere,
+            messageId: message.id,
+            messageCreatedAt: message.createdAt,
+            positionAmongAll,
+            action: "mutate",
+          });
+        }
+      });
+      if (!wantsVariant) {
+        await touchConversation(messageConversationId);
+      }
+    } finally {
+      activeGenerations.delete(lockKey);
+    }
+  }
+  const stored = {
+    ...(message as any),
+    content,
+    variantsJson: JSON.stringify(variants),
+    activeVariant,
+  };
+  return res.json({
+    ok: true,
+    message: serializeMessage(stored),
+    id: messageId,
+    content,
+    activeVariant,
+    variantCount: variants.length,
+    variants,
+  });
+});
+router.patch("/:characterId/messages/:messageId", editAssistantMessageHandler);
+router.put("/:characterId/messages/:messageId", editAssistantMessageHandler);
+router.post("/:characterId/messages/:messageId/edit", editAssistantMessageHandler);
+
+// ---------------------------------------------------------------------------
+// Pinned memories: user-curated facts injected into every prompt. Pins can be
+// character-wide (conversationId null) or scoped to one conversation.
+// ---------------------------------------------------------------------------
+router.get("/:characterId/memory/pins", asyncHandler(async (req, res) => {
+  const userId = await getCurrentUserId(req);
+  if (!userId) return res.status(401).json({ error: "Not signed in." });
+  const { characterId } = req.params;
+  const character = await prisma.character.findUnique({ where: { id: characterId } });
+  if (!character || character.ownerId !== userId) {
+    return res.status(404).json({ error: "Character not found." });
+  }
+  const rawConversationId = typeof req.query.conversationId === "string" && req.query.conversationId.trim()
+    ? req.query.conversationId.trim()
+    : null;
+  let pins: PinRow[] = [];
+  if (rawConversationId) {
+    if (!conversationDelegate()) return res.status(404).json({ error: "Conversation not found." });
+    const conversation = await getConversationForUser(characterId, userId, rawConversationId);
+    if (!conversation) return res.status(404).json({ error: "Conversation not found." });
+    pins = await listPinRows(characterId, userId, { conversationId: conversation.id });
+  } else {
+    pins = await listPinRows(characterId, userId, { includeAll: true });
+  }
+  return res.json({ pins });
+}));
+
+router.post("/:characterId/memory/pins", asyncHandler(async (req, res) => {
+  const userId = await getCurrentUserId(req);
+  if (!userId) return res.status(401).json({ error: "Not signed in." });
+  const { characterId } = req.params;
+  const character = await prisma.character.findUnique({ where: { id: characterId } });
+  if (!character || character.ownerId !== userId) {
+    return res.status(404).json({ error: "Character not found." });
+  }
+  const delegate = pinnedMemoryDelegate();
+  if (!delegate || typeof delegate.create !== "function") {
+    return res.status(503).json({ error: "Pinned memories aren't available right now. Please try again shortly." });
+  }
+  const body = req.body ?? {};
+  const content = typeof body.content === "string" ? body.content.trim().slice(0, 2000) : "";
+  if (!content) return res.status(400).json({ error: "Pin content can't be empty." });
+  const categoryRaw = typeof body.category === "string" ? body.category.trim().slice(0, 40) : "";
+  const category = categoryRaw || "fact";
+  const rawConversationId = body.conversationId;
+  let conversationId: string | null = null;
+  if (rawConversationId !== undefined && rawConversationId !== null && rawConversationId !== "") {
+    if (typeof rawConversationId !== "string") {
+      return res.status(400).json({ error: "conversationId must be a string or null." });
+    }
+    if (!conversationDelegate()) return res.status(404).json({ error: "Conversation not found." });
+    const conversation = await getConversationForUser(characterId, userId, rawConversationId.trim());
+    if (!conversation) return res.status(404).json({ error: "Conversation not found." });
+    conversationId = conversation.id;
+  }
+  const existingPins = await listPinRows(characterId, userId, { conversationId });
+  if (existingPins.length >= MAX_MEMORY_PANEL_PINS) {
+    return res.status(400).json({
+      error: `You can pin up to ${MAX_MEMORY_PANEL_PINS} memories per story. Edit or remove one to add another.`,
+    });
+  }
+  const created = await delegate.create({
+    data: { characterId, userId, conversationId, content, category },
+  });
+  return res.json({ pin: normalizePin(created ?? { characterId, userId, conversationId, content, category }) });
+}));
+
+const updatePinHandler = asyncHandler(async (req, res) => {
+  const userId = await getCurrentUserId(req);
+  if (!userId) return res.status(401).json({ error: "Not signed in." });
+  const { characterId, pinId } = req.params;
+  const character = await prisma.character.findUnique({ where: { id: characterId } });
+  if (!character || character.ownerId !== userId) {
+    return res.status(404).json({ error: "Character not found." });
+  }
+  const existing = await findPinForUser(characterId, userId, pinId);
+  if (!existing) return res.status(404).json({ error: "Memory not found." });
+  const delegate = pinnedMemoryDelegate();
+  if (!delegate || typeof delegate.update !== "function") {
+    return res.status(503).json({ error: "Pinned memories aren't available right now. Please try again shortly." });
+  }
+  const body = req.body ?? {};
+  const data: Record<string, unknown> = {};
+  if (body.content !== undefined) {
+    const content = typeof body.content === "string" ? body.content.trim().slice(0, 2000) : "";
+    if (!content) return res.status(400).json({ error: "Pin content can't be empty." });
+    data.content = content;
+  }
+  if (body.category !== undefined) {
+    const category = typeof body.category === "string" ? body.category.trim().slice(0, 40) : "";
+    data.category = category || "fact";
+  }
+  if (body.conversationId !== undefined) {
+    if (body.conversationId === null || body.conversationId === "") {
+      data.conversationId = null;
+    } else if (typeof body.conversationId === "string") {
+      if (!conversationDelegate()) return res.status(404).json({ error: "Conversation not found." });
+      const conversation = await getConversationForUser(characterId, userId, body.conversationId.trim());
+      if (!conversation) return res.status(404).json({ error: "Conversation not found." });
+      data.conversationId = conversation.id;
+    } else {
+      return res.status(400).json({ error: "conversationId must be a string or null." });
+    }
+  }
+  if (Object.keys(data).length === 0) {
+    return res.status(400).json({ error: "Nothing to update." });
+  }
+  const updated = await delegate.update({ where: { id: existing.id }, data });
+  return res.json({ pin: normalizePin(updated ?? { ...existing, ...data }) });
+});
+router.patch("/:characterId/memory/pins/:pinId", updatePinHandler);
+router.put("/:characterId/memory/pins/:pinId", updatePinHandler);
+
+router.delete("/:characterId/memory/pins/:pinId", asyncHandler(async (req, res) => {
+  const userId = await getCurrentUserId(req);
+  if (!userId) return res.status(401).json({ error: "Not signed in." });
+  const { characterId, pinId } = req.params;
+  const character = await prisma.character.findUnique({ where: { id: characterId } });
+  if (!character || character.ownerId !== userId) {
+    return res.status(404).json({ error: "Character not found." });
+  }
+  const existing = await findPinForUser(characterId, userId, pinId);
+  if (!existing) return res.status(404).json({ error: "Memory not found." });
+  const delegate = pinnedMemoryDelegate();
+  if (!delegate || typeof delegate.delete !== "function") {
+    return res.status(503).json({ error: "Pinned memories aren't available right now. Please try again shortly." });
+  }
+  await delegate.delete({ where: { id: existing.id } });
+  return res.json({ ok: true });
 }));
 
 router.delete("/:characterId/messages/:messageId", asyncHandler(async (req, res) => {
@@ -746,43 +2338,69 @@ router.delete("/:characterId/messages/:messageId", asyncHandler(async (req, res)
   if (!character || character.ownerId !== userId) {
     return res.status(404).json({ error: "Character not found." });
   }
-  if (activeGenerations.has(characterId) || activeSummaries.has(characterId)) return res.status(409).json({ error: "Conversation is updating. Please try again shortly." });
-  activeGenerations.add(characterId);
-  try {
-    const message = await prisma.message.findFirst({
-      where: { id: messageId, characterId, userId },
-      select: { id: true, createdAt: true },
-    });
-    if (!message) {
-      return res.status(404).json({ error: "Message not found." });
-    }
+  const message = await prisma.message.findFirst({
+    where: { id: messageId, characterId, userId },
+    select: { id: true, createdAt: true, conversationId: true },
+  });
+  if (!message) {
+    return res.status(404).json({ error: "Message not found." });
+  }
 
-    // summarizedThrough is a positional cursor into chronological history.
-    // Deleting inside that prefix would make the cursor skip one live message
-    // on the next request. Keep summarized history immutable, just like edits.
+  const messageConversationId =
+    typeof (message as any).conversationId === "string" && (message as any).conversationId
+      ? (message as any).conversationId as string
+      : null;
+  if (conversationThreadBusy(characterId, messageConversationId)) {
+    return res.status(409).json({ error: "Conversation is updating. Please try again shortly." });
+  }
+  const lockKey = conversationLockKey(characterId, messageConversationId);
+  activeGenerations.add(lockKey);
+  try {
+    const conversation = messageConversationId
+      ? await getConversationForUser(characterId, userId, messageConversationId)
+      : null;
+    const scope = memoryScopeFor(character, conversation);
+    const scopedWhere = messageConversationId
+      ? { characterId, userId, conversationId: messageConversationId }
+      : messageScopeWhere(characterId, userId, conversation);
+
+    // Deleting a message inside the summarized prefix must also invalidate the
+    // stale memorySummary (not merely decrement summarizedThrough) so deleted
+    // text never lingers in the story's summary.
     const positionAmongAll =
       (await prisma.message.count({
         where: {
-          characterId,
-          userId,
+          ...scopedWhere,
           OR: [
             { createdAt: { lt: message.createdAt } },
             { createdAt: message.createdAt, id: { lt: message.id } },
           ],
         },
       })) + 1;
-    if (positionAmongAll <= character.summarizedThrough) {
-      return res.status(400).json({ error: "That message is too old to delete." });
-    }
 
-    await prisma.message.delete({ where: { id: messageId } });
-    const relationshipLevel = await reportRelationshipLevel(characterId, userId, false);
+    await prisma.$transaction(async tx => {
+      await tx.message.delete({ where: { id: messageId } });
+      await invalidateSummaryOnMessageChange(tx, {
+        characterId,
+        userId,
+        conversation,
+        scope,
+        scopedWhere,
+        messageId: message.id,
+        messageCreatedAt: message.createdAt,
+        positionAmongAll,
+        action: "delete",
+      });
+    });
+    const relationshipLevel = await reportRelationshipLevel(characterId, userId, false, conversation);
     return res.json({ ok: true, relationshipLevel });
-  } finally { activeGenerations.delete(characterId); }
+  } finally { activeGenerations.delete(lockKey); }
 }));
 
 // Resets a conversation: wipes stored messages and the running memory summary
 // for this character, scoped to the current user, without deleting the character itself.
+// Pass a conversationId to reset just one thread; omitting it resets all of
+// this user's threads for the character (the legacy single-chat behavior).
 router.delete("/:characterId", asyncHandler(async (req, res) => {
   const userId = await getCurrentUserId(req);
   if (!userId) return res.status(401).json({ error: "Not signed in." });
@@ -792,18 +2410,77 @@ router.delete("/:characterId", asyncHandler(async (req, res) => {
   if (!character || character.ownerId !== userId) {
     return res.status(404).json({ error: "Character not found." });
   }
-  if (activeGenerations.has(characterId) || activeSummaries.has(characterId)) return res.status(409).json({ error: "Conversation is updating. Please try again shortly." });
-  activeGenerations.add(characterId);
+  const rawConversationId =
+    (typeof req.query.conversationId === "string" ? req.query.conversationId : undefined) ??
+    (typeof req.body?.conversationId === "string" ? req.body.conversationId : undefined);
+  const requestedConversationId = typeof rawConversationId === "string" && rawConversationId.trim()
+    ? rawConversationId.trim()
+    : null;
+  let scopedConversation: ConversationRow | null = null;
+  if (requestedConversationId) {
+    if (!conversationDelegate()) return res.status(404).json({ error: "Conversation not found." });
+    scopedConversation = await getConversationForUser(characterId, userId, requestedConversationId);
+    if (!scopedConversation) return res.status(404).json({ error: "Conversation not found." });
+  }
+  if (scopedConversation) {
+    if (conversationThreadBusy(characterId, scopedConversation.id)) {
+      return res.status(409).json({ error: "Conversation is updating. Please try again shortly." });
+    }
+    const lockKey = conversationLockKey(characterId, scopedConversation.id);
+    activeGenerations.add(lockKey);
+    try {
+      const conversationId = scopedConversation.id;
+      const scopeWhere = { characterId, userId, conversationId };
+      await prisma.$transaction(async tx => {
+        await tx.message.deleteMany({ where: scopeWhere });
+        const pins = (tx as any).pinnedMemory;
+        if (pins && typeof pins.deleteMany === "function") {
+          await pins.deleteMany({ where: { characterId, userId, conversationId } });
+        }
+        const conv = (tx as any).conversation;
+        if (conv && typeof conv.update === "function") {
+          await conv.update({
+            where: { id: conversationId },
+            data: {
+              memorySummary: "", summarizedThrough: 0, recallAfterCreatedAt: null, recallAfterId: "", explicitEverUsed: false,
+            },
+          });
+        }
+      });
+      const relationshipLevel = await reportRelationshipLevel(characterId, userId, false, null);
+      return res.json({ ok: true, relationshipLevel });
+    } finally { activeGenerations.delete(lockKey); }
+  }
+
+  // Full character reset wipes every story, so it waits for any active work
+  // on any thread and blocks new work on all threads via activeBulkDeletes.
+  if (hasActiveWorkForCharacter(characterId)) {
+    return res.status(409).json({ error: "Conversation is updating. Please try again shortly." });
+  }
+  activeBulkDeletes.add(characterId);
   try {
     await prisma.$transaction(async tx => {
       await tx.message.deleteMany({ where: { characterId, userId } });
+      const pins = (tx as any).pinnedMemory;
+      if (pins && typeof pins.deleteMany === "function") {
+        await pins.deleteMany({ where: { characterId, userId } });
+      }
+      const conv = (tx as any).conversation;
+      if (conv && typeof conv.updateMany === "function") {
+        await conv.updateMany({
+          where: { characterId, userId },
+          data: {
+            memorySummary: "", summarizedThrough: 0, recallAfterCreatedAt: null, recallAfterId: "", explicitEverUsed: false,
+          },
+        });
+      }
       await tx.character.update({ where: { id: characterId }, data: {
         memorySummary: "", summarizedThrough: 0, recallAfterCreatedAt: null, recallAfterId: "", explicitEverUsed: false,
       } });
     });
 
     return res.json({ ok: true, relationshipLevel: 0 });
-  } finally { activeGenerations.delete(characterId); }
+  } finally { activeBulkDeletes.delete(characterId); }
 }));
 
 // GET /api/chat/:characterId/memory — the running memory summary + how much
@@ -821,12 +2498,29 @@ router.get("/:characterId/memory", asyncHandler(async (req, res) => {
     return res.status(404).json({ error: "Character not found." });
   }
 
-  const totalMessages = await prisma.message.count({ where: { characterId, userId } });
+  const requestedConversationId = typeof req.query.conversationId === "string" && req.query.conversationId.trim()
+    ? req.query.conversationId.trim()
+    : undefined;
+  if (requestedConversationId && !conversationDelegate()) {
+    return res.status(404).json({ error: "Conversation not found." });
+  }
+  const { conversation, error: conversationError } = await resolveConversationForRequest(
+    characterId, userId, character, requestedConversationId
+  );
+  if (conversationError) return res.status(404).json({ error: conversationError });
+  const scope = memoryScopeFor(character, conversation);
+  const totalMessages = await prisma.message.count({
+    where: messageScopeWhere(characterId, userId, conversation),
+  });
+  const pins = await listPinRows(characterId, userId, { conversationId: conversation?.id ?? null });
 
   return res.json({
-    memorySummary: character.memorySummary,
-    summarizedThrough: character.summarizedThrough,
+    memorySummary: scope.memorySummary,
+    summarizedThrough: scope.summarizedThrough,
     totalMessages,
+    conversationId: conversation?.id ?? null,
+    pins,
+    pinnedFacts: pins.map(pin => pin.content),
   });
 }));
 
@@ -845,50 +2539,145 @@ router.put("/:characterId/memory", asyncHandler(async (req, res) => {
   if (!character || character.ownerId !== userId) {
     return res.status(404).json({ error: "Character not found." });
   }
-  if (activeGenerations.has(characterId) || activeSummaries.has(characterId)) return res.status(409).json({ error: "Conversation is updating. Please try again shortly." });
-  activeGenerations.add(characterId);
+  const body = req.body ?? {};
+  const rawConversationId =
+    (typeof body.conversationId === "string" ? body.conversationId : undefined) ??
+    (typeof req.query.conversationId === "string" ? req.query.conversationId : undefined);
+  const requestedConversationId = typeof rawConversationId === "string" && rawConversationId.trim()
+    ? rawConversationId.trim()
+    : undefined;
+  if (requestedConversationId && !conversationDelegate()) {
+    return res.status(404).json({ error: "Conversation not found." });
+  }
+  const { conversation, error: conversationError } = await resolveConversationForRequest(
+    characterId, userId, character, requestedConversationId
+  );
+  if (conversationError) return res.status(404).json({ error: conversationError });
+  if (conversationThreadBusy(characterId, conversation?.id ?? null)) {
+    return res.status(409).json({ error: "Conversation is updating. Please try again shortly." });
+  }
+  const scopeWhere = messageScopeWhere(characterId, userId, conversation);
+  const lockKey = conversationLockKey(characterId, conversation?.id ?? null);
+  activeGenerations.add(lockKey);
   try {
-    const body = req.body ?? {};
     if (body.forget === true) {
       const updated = await prisma.$transaction(async tx => {
-        const [totalMessages, lastMessage] = await Promise.all([
-          tx.message.count({ where: { characterId, userId } }),
-          tx.message.findFirst({
-            where: { characterId, userId },
-            orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+        const currentScope = memoryScopeFor(character, conversation);
+        const totalMessages = await tx.message.count({ where: scopeWhere });
+        // Forget only already-summarized long-term memory (plus saved pins),
+        // keeping the live unsummarized conversation — including the character's
+        // last reply — visible to the model on the next turn.
+        const currentCursor = Number.isInteger(currentScope.summarizedThrough) ? currentScope.summarizedThrough : 0;
+        const keepCursor = currentCursor < totalMessages
+          ? Math.max(0, currentCursor)
+          : Math.max(0, totalMessages - 2);
+        let cutoffMessage: { id: string; createdAt: Date } | null = null;
+        if (keepCursor > 0) {
+          const atCursor = await tx.message.findMany({
+            where: scopeWhere,
+            orderBy: [{ createdAt: "asc" }, { id: "asc" }],
+            skip: keepCursor - 1,
+            take: 1,
             select: { id: true, createdAt: true },
-          }),
-        ]);
+          });
+          cutoffMessage = atCursor[0] ?? null;
+        }
+        const data = {
+          memorySummary: "",
+          summarizedThrough: keepCursor,
+          recallAfterCreatedAt: cutoffMessage?.createdAt ?? null,
+          recallAfterId: cutoffMessage?.id ?? "",
+        };
+        // An explicit conversation forget only clears that thread's pins and
+        // leaves character-wide (global) pins alone. A forget without an id
+        // clears the global pins plus the active conversation's pins, never
+        // touching other threads.
+        const pins = (tx as any).pinnedMemory;
+        if (pins && typeof pins.deleteMany === "function") {
+          const pinWhere: Record<string, unknown> = requestedConversationId
+            ? { characterId, userId, conversationId: conversation ? conversation.id : requestedConversationId }
+            : conversation
+              ? { characterId, userId, OR: [{ conversationId: null }, { conversationId: conversation.id }] }
+              : { characterId, userId, conversationId: null };
+          await pins.deleteMany({ where: pinWhere });
+        }
+        if (conversation) {
+          const conv = (tx as any).conversation;
+          if (conv && typeof conv.update === "function") {
+            return conv.update({ where: { id: conversation.id }, data });
+          }
+        }
         return tx.character.update({
           where: { id: characterId },
-          data: {
-            memorySummary: "", summarizedThrough: totalMessages,
-            recallAfterCreatedAt: lastMessage?.createdAt ?? null, recallAfterId: lastMessage?.id ?? "",
-          },
+          data,
         });
       });
-      return res.json({ memorySummary: updated.memorySummary, summarizedThrough: updated.summarizedThrough });
+      return res.json({
+        memorySummary: updated?.memorySummary ?? "",
+        summarizedThrough: updated?.summarizedThrough ?? 0,
+      });
     }
 
-    const memorySummary = typeof body.memorySummary === "string" ? body.memorySummary.trim().slice(0, 4000) : null;
-    if (memorySummary === null) {
+    const pinsProvided = body.pinnedFacts !== undefined;
+    let pinsToStore: string[] | null = null;
+    if (pinsProvided) {
+      pinsToStore = cleanSafePins(body.pinnedFacts);
+      if (pinsToStore === null) {
+        return res.status(400).json({ error: "pinnedFacts must be an array." });
+      }
+      const pinDelegate = pinnedMemoryDelegate();
+      if (!pinDelegate || typeof pinDelegate.deleteMany !== "function" || typeof pinDelegate.create !== "function") {
+        return res.status(503).json({ error: "Pinned memories aren't available right now. Please try again shortly." });
+      }
+    }
+    let memorySummary: string | null = null;
+    if (body.memorySummary !== undefined) {
+      if (typeof body.memorySummary !== "string") {
+        return res.status(400).json({ error: "memorySummary must be a string." });
+      }
+      memorySummary = body.memorySummary.trim().slice(0, 4000);
+    } else if (!pinsProvided) {
       return res.status(400).json({ error: "memorySummary must be a string." });
     }
-    const updated = await prisma.character.update({
-      where: { id: characterId },
-      data: { memorySummary },
+    let updated: any = null;
+    if (memorySummary !== null) {
+      if (conversation) {
+        const delegate = conversationDelegate();
+        if (delegate && typeof delegate.update === "function") {
+          updated = await delegate.update({ where: { id: conversation.id }, data: { memorySummary } });
+        }
+      }
+      if (!updated) {
+        updated = await prisma.character.update({
+          where: { id: characterId },
+          data: { memorySummary },
+        });
+      }
+    }
+    if (pinsProvided && pinsToStore) {
+      await replaceScopedPinRows(characterId, userId, conversation?.id ?? null, pinsToStore);
+    }
+    const currentScope = memoryScopeFor(character, conversation);
+    return res.json({
+      memorySummary: memorySummary !== null
+        ? (updated?.memorySummary ?? memorySummary)
+        : currentScope.memorySummary,
+      summarizedThrough: memorySummary !== null
+        ? (Number.isInteger(updated?.summarizedThrough)
+            ? updated.summarizedThrough
+            : currentScope.summarizedThrough)
+        : currentScope.summarizedThrough,
+      ...(pinsProvided ? { pinnedFacts: pinsToStore ?? [] } : {}),
     });
-    return res.json({ memorySummary: updated.memorySummary, summarizedThrough: updated.summarizedThrough });
-  } finally { activeGenerations.delete(characterId); }
+  } finally { activeGenerations.delete(lockKey); }
 }));
 
-const GROQ_TTS_TIMEOUT_MS = Number(process.env.GROQ_TTS_TIMEOUT_SECONDS || "20") * 1000;
 const MAX_SPEECH_INPUT_CHARS = 2000; // caps how much of a long reply we'll ever synthesize in one request
 
-// POST /api/chat/:characterId/speak — text-to-speech for a message, using
-// Groq's Orpheus TTS (same GROQ_API_KEY as chat; no separate key needed).
-// Orpheus caps input at 200 characters per call, so longer text is split on
-// sentence boundaries and the resulting WAV clips are stitched into one file.
+// POST /api/chat/:characterId/speak — text-to-speech for a message.
+// Provider routing, language detection, action stripping, and per-character
+// voice selection live in lib/providers/tts.ts. Failures stay in-world and
+// never mention providers, keys, or server administration.
 router.post("/:characterId/speak", asyncHandler(async (req, res) => {
   const userId = await getCurrentUserId(req);
   if (!userId) return res.status(401).json({ error: "Not signed in." });
@@ -899,52 +2688,41 @@ router.post("/:characterId/speak", asyncHandler(async (req, res) => {
     return res.status(404).json({ error: "Character not found." });
   }
 
-  if (!isGroqConfigured()) {
-    return res.status(400).json({
-      error: "Voice playback needs a GROQ_API_KEY set in .env (Groq is currently the only configured TTS provider).",
-    });
-  }
-
   const limit = checkRateLimit(`speak:${userId}`, 20, 60);
   if (limit.limited) {
     res.set("Retry-After", String(limit.retryAfterSeconds));
-    return res.status(429).json({ error: "Too many voice requests. Please slow down a bit." });
+    return res.status(429).json({ error: userFacingError("voiceRateLimit") });
   }
 
   const body = req.body ?? {};
   const text = typeof body.text === "string" ? body.text.trim().slice(0, MAX_SPEECH_INPUT_CHARS) : "";
   if (!text) {
-    return res.status(400).json({ error: "No text to speak." });
+    return res.status(400).json({ error: userFacingError("voiceNothingToSay") });
   }
   const requestedVoice = typeof body.voice === "string" ? body.voice : undefined;
-  const voice: TtsVoice = (TTS_VOICES as readonly string[]).includes(requestedVoice ?? "")
-    ? (requestedVoice as TtsVoice)
-    : "hannah";
+  const requestVoiceId = typeof body.voiceId === "string" && body.voiceId.trim() ? body.voiceId.trim() : undefined;
 
-  const apiKey = getGroqKeys()[0]?.key;
-  if (!apiKey) {
-    return res.status(400).json({ error: "Voice playback needs a GROQ_API_KEY set in .env." });
-  }
-
-  const chunks = splitForSpeech(text);
   try {
-    const buffers: Buffer[] = [];
-    for (const chunk of chunks) {
-      buffers.push(await synthesizeGroqSpeech(chunk, voice, apiKey, GROQ_TTS_TIMEOUT_MS));
-    }
-    const combined = concatWavBuffers(buffers);
-    res.set("Content-Type", "audio/wav");
+    const result = await synthesizeCharacterSpeech({
+      text,
+      characterId,
+      characterName: character.name,
+      voiceId: requestVoiceId ?? (typeof (character as any).voiceId === "string" ? (character as any).voiceId : null),
+      legacyVoice: requestedVoice,
+    });
+    res.set("Content-Type", result.contentType);
     res.set("Cache-Control", "no-store");
-    return res.send(combined);
+    return res.send(result.audio);
   } catch (err) {
-    console.error("[chat] TTS synthesis failed:", err);
-    const message = err instanceof Error ? err.message : String(err);
-    if (message.includes("model_terms_required") || message.includes("requires terms acceptance")) {
-      return res.status(502).json({
-        error: "Voice playback needs the Groq Orpheus model terms to be accepted in the Groq console. Please contact the server admin.",
-      });
+    if (err instanceof SpeechInputError) {
+      return res.status(400).json({ error: userFacingError("voiceNothingToSay") });
     }
-    return res.status(502).json({ error: "Couldn't generate audio right now. Please try again." });
+    if (err instanceof SpeechUnavailableError) {
+      console.error("[chat] TTS unavailable:", err.message);
+      return res.status(503).json({ error: userFacingError("voiceUnavailable") });
+    }
+    console.error("[chat] TTS synthesis failed:", err);
+    return res.status(502).json({ error: userFacingError("voiceFailed") });
   }
 }));
 
@@ -952,7 +2730,12 @@ router.post("/:characterId/speak", asyncHandler(async (req, res) => {
 // so a chatty conversation doesn't re-write it every turn) and returns the
 // freshly computed relationship level. Pure DB reads/writes — no provider
 // call, so this never costs API tokens.
-async function reportRelationshipLevel(characterId: string, userId: string, explicitMode: boolean): Promise<number> {
+async function reportRelationshipLevel(
+  characterId: string,
+  userId: string,
+  explicitMode: boolean,
+  conversation?: ConversationRow | null
+): Promise<number> {
   // OPTIMIZATION: Parallelize the two independent DB reads
   const [character, totalMessages] = await Promise.all([
     prisma.character.findUnique({
@@ -963,11 +2746,59 @@ async function reportRelationshipLevel(characterId: string, userId: string, expl
   ]);
 
   let explicitEverUsed = character?.explicitEverUsed ?? false;
-  if (explicitMode && !explicitEverUsed) {
-    await prisma.character.update({ where: { id: characterId }, data: { explicitEverUsed: true } });
-    explicitEverUsed = true;
+  if (explicitMode) {
+    if (!explicitEverUsed) {
+      await prisma.character.update({ where: { id: characterId }, data: { explicitEverUsed: true } });
+      explicitEverUsed = true;
+    }
+    if (conversation && !conversation.explicitEverUsed) {
+      const delegate = conversationDelegate();
+      if (delegate && typeof delegate.update === "function") {
+        try {
+          await delegate.update({ where: { id: conversation.id }, data: { explicitEverUsed: true } });
+        } catch (err) {
+          console.warn("[chat] could not mark conversation explicit:", err);
+        }
+      }
+    }
   }
   return computeRelationshipLevel(totalMessages, explicitEverUsed);
+}
+
+type SummaryFoldResult = {
+  folded: boolean;
+  memorySummary?: string;
+  summarizedThrough?: number;
+};
+
+const MAX_STORED_SUMMARY_CHARS = 7900;
+
+function clampStoredSummary(text: string): string {
+  const clean = text.trim();
+  if (clean.length <= MAX_STORED_SUMMARY_CHARS) return clean;
+  const slice = clean.slice(0, MAX_STORED_SUMMARY_CHARS);
+  const boundary = Math.max(slice.lastIndexOf(". "), slice.lastIndexOf("। "), slice.lastIndexOf("\n"));
+  return (boundary >= Math.floor(MAX_STORED_SUMMARY_CHARS * 0.7) ? slice.slice(0, boundary + 1) : slice).trim();
+}
+
+function scheduleBackgroundSummarize(
+  characterId: string,
+  userId: string,
+  intelligence: number,
+  recentWindow: number,
+  summarizeTrigger: number,
+  conversationId?: string | null
+): void {
+  maybeSummarize(characterId, userId, intelligence, recentWindow, summarizeTrigger, conversationId, "post-reply")
+    .catch((err) => {
+      console.error("summarize failed", err);
+      const retryDelayMs = process.env.NODE_ENV === "test" ? 10 : 1000;
+      const timer = setTimeout(() => {
+        maybeSummarize(characterId, userId, intelligence, recentWindow, summarizeTrigger, conversationId, "post-reply")
+          .catch((retryErr) => console.error("summarize retry failed", retryErr));
+      }, retryDelayMs);
+      timer.unref?.();
+    });
 }
 
 async function maybeSummarize(
@@ -975,34 +2806,54 @@ async function maybeSummarize(
   userId: string,
   intelligence: number = 5,
   recentWindow: number = RECENT_MESSAGE_WINDOW,
-  summarizeTrigger: number = SUMMARIZE_TRIGGER
-) {
-  if (activeSummaries.has(characterId)) return;
-  activeSummaries.add(characterId);
+  summarizeTrigger: number = SUMMARIZE_TRIGGER,
+  conversationId?: string | null,
+  mode: "pre-reply" | "post-reply" = "post-reply"
+): Promise<SummaryFoldResult> {
+  if (activeBulkDeletes.has(characterId)) return { folded: false };
+  const summaryKey = conversationLockKey(characterId, conversationId);
+  if (activeSummaries.has(summaryKey)) {
+    console.warn(
+      `[chat] skipped ${mode} summary fold: memory is already updating`,
+      JSON.stringify({ characterId, conversationId: conversationId ?? null })
+    );
+    return { folded: false };
+  }
+  activeSummaries.add(summaryKey);
   try {
+  if (typeof (prisma.message as any)?.count !== "function" || typeof (prisma.message as any)?.findMany !== "function") {
+    return { folded: false };
+  }
   const character = await prisma.character.findUnique({ where: { id: characterId } });
-  if (!character) return;
+  if (!character) return { folded: false };
 
-  const total = await prisma.message.count({ where: { characterId, userId } });
-  const unsummarized = total - character.summarizedThrough;
-  if (unsummarized < summarizeTrigger) return;
+  let conversation: ConversationRow | null = null;
+  if (conversationId && conversationDelegate()) {
+    conversation = await getConversationForUser(characterId, userId, conversationId);
+  }
+  const scope = memoryScopeFor(character, conversation);
+  const messageWhere = messageScopeWhere(characterId, userId, conversation);
+
+  const total = await prisma.message.count({ where: messageWhere });
+  const unsummarized = total - scope.summarizedThrough;
+  if (unsummarized < summarizeTrigger) return { folded: false };
 
   const toFoldCount = unsummarized - recentWindow;
-  if (toFoldCount <= 0) return;
+  if (toFoldCount <= 0) return { folded: false };
 
   const toFold = await prisma.message.findMany({
-    where: { characterId, userId },
+    where: messageWhere,
     orderBy: [{ createdAt: "asc" }, { id: "asc" }],
-    skip: character.summarizedThrough,
+    skip: scope.summarizedThrough,
     take: intelligence >= 10 && hazelnutContextEnabled() ? Math.min(toFoldCount, 24) : toFoldCount,
     select: { id: true, role: true, content: true, createdAt: true },
   });
-  if (toFold.length === 0) return;
+  if (toFold.length === 0) return { folded: false };
 
   // Bound each fold if memory processing was down for a long time. Process a
   // contiguous prefix only, so the cursor never skips an unprocessed message.
   if (intelligence >= 10 && hazelnutContextEnabled()) {
-    let tokens = estimateTokens(character.memorySummary || "") + 250;
+    let tokens = estimateTokens(scope.memorySummary || "") + 250;
     let count = 0;
     for (const message of toFold) {
       const next = estimateTokens(message.content) + 8;
@@ -1014,33 +2865,65 @@ async function maybeSummarize(
   // A question or offered action needs its answer to remain in recent
   // context. This applies to every engine, not only compact Hazelnut.
   if (toFold[toFold.length - 1]?.role === "user") toFold.pop();
-  if (toFold.length === 0) return;
-  const updatedSummary = await withTokenAccounting(intelligence >= 10 ? PREMIUM_ENGINE_ID : "other", "memory", () => summarizeConversation(
+  if (toFold.length === 0) return { folded: false };
+  const rawUpdatedSummary = await withTokenAccounting(intelligence >= 10 ? PREMIUM_ENGINE_ID : "other", "memory", () => summarizeConversation(
     character,
-    character.memorySummary,
+    scope.memorySummary,
     toFold,
-    character.isExplicit || character.explicitEverUsed,
+    character.isExplicit || character.explicitEverUsed || scope.explicitEverUsed,
     intelligence
   ));
+  const updatedSummary = clampStoredSummary(rawUpdatedSummary);
+  const nextSummarizedThrough = scope.summarizedThrough + toFold.length;
 
   // Concurrent chat requests can reach this function with the same cursor.
   // Commit only if the cursor is still unchanged; otherwise this summary was
   // generated from stale state and must not overwrite the newer summary.
+  if (conversation) {
+    const delegate = conversationDelegate();
+    if (delegate && typeof delegate.updateMany === "function") {
+      const committed = await delegate.updateMany({
+        where: {
+          id: conversation.id,
+          summarizedThrough: scope.summarizedThrough,
+          memorySummary: scope.memorySummary,
+        },
+        data: {
+          memorySummary: updatedSummary,
+          summarizedThrough: nextSummarizedThrough,
+        },
+      });
+      if (committed?.count === 0) {
+        console.warn(`[chat] skipped stale memory-summary write for conversation ${conversation.id}`);
+        return { folded: false };
+      }
+      return { folded: true, memorySummary: updatedSummary, summarizedThrough: nextSummarizedThrough };
+    }
+    if (delegate && typeof delegate.update === "function") {
+      await delegate.update({
+        where: { id: conversation.id },
+        data: { memorySummary: updatedSummary, summarizedThrough: nextSummarizedThrough },
+      });
+      return { folded: true, memorySummary: updatedSummary, summarizedThrough: nextSummarizedThrough };
+    }
+  }
   const committed = await prisma.character.updateMany({
     where: {
       id: characterId,
-      summarizedThrough: character.summarizedThrough,
-      memorySummary: character.memorySummary,
+      summarizedThrough: scope.summarizedThrough,
+      memorySummary: scope.memorySummary,
     },
     data: {
       memorySummary: updatedSummary,
-      summarizedThrough: character.summarizedThrough + toFold.length,
+      summarizedThrough: nextSummarizedThrough,
     },
   });
   if (committed.count === 0) {
     console.warn(`[chat] skipped stale memory-summary write for character ${characterId}`);
+    return { folded: false };
   }
-  } finally { activeSummaries.delete(characterId); }
+  return { folded: true, memorySummary: updatedSummary, summarizedThrough: nextSummarizedThrough };
+  } finally { activeSummaries.delete(summaryKey); }
 }
 
 export default router;

@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { measureReply } from "./providers/replyMetrics";
 import type { Arms } from "./roleplayFlags";
+import type { ProviderReplyTelemetry } from "./providers";
 
 /**
  * One structured log line per generated reply, for evaluating the roleplay
@@ -41,6 +42,8 @@ export type TelemetryInput = {
   /** Messages in the conversation before this reply (folded + recent). */
   turn: number;
   reply: string;
+  /** Optional content-free provider latency/failover summary from the scheduler. */
+  providerTelemetry?: ProviderReplyTelemetry | null;
 };
 
 export type ReplyTelemetry = {
@@ -59,12 +62,20 @@ export type ReplyTelemetry = {
   endsQuestion: boolean;
   assistantisms: number;
   tics: number;
+  /** Additive provider latency fields, present only when the scheduler reported them. */
+  provider?: string;
+  providerAttempted?: string[];
+  providerHedged?: boolean;
+  providerTtftMs?: number | null;
+  providerFirstVisibleMs?: number | null;
+  providerFallbackCount?: number;
+  providerTotalMs?: number;
 };
 
 export function buildReplyTelemetry(input: TelemetryInput, now: Date = new Date()): ReplyTelemetry {
   const m = measureReply(typeof input.reply === "string" ? input.reply : "");
   const whole = (n: unknown) => (typeof n === "number" && Number.isFinite(n) ? Math.max(0, Math.floor(n)) : 0);
-  return {
+  const out: ReplyTelemetry = {
     v: 1,
     ts: now.toISOString(),
     uh: pseudonym(String(input.userId ?? "")),
@@ -81,6 +92,23 @@ export function buildReplyTelemetry(input: TelemetryInput, now: Date = new Date(
     assistantisms: m.assistantisms,
     tics: m.tics,
   };
+  const provider = input.providerTelemetry;
+  if (provider && typeof provider === "object") {
+    if (provider.winner) out.provider = String(provider.winner).slice(0, 64);
+    out.providerAttempted = Array.isArray(provider.attempted)
+      ? provider.attempted.map(name => String(name).slice(0, 64)).slice(0, 16)
+      : [];
+    out.providerHedged = Boolean(provider.hedged);
+    out.providerTtftMs = typeof provider.ttftMs === "number" && Number.isFinite(provider.ttftMs)
+      ? Math.max(0, Math.round(provider.ttftMs))
+      : null;
+    out.providerFirstVisibleMs = typeof provider.firstVisibleMs === "number" && Number.isFinite(provider.firstVisibleMs)
+      ? Math.max(0, Math.round(provider.firstVisibleMs))
+      : null;
+    out.providerFallbackCount = whole(provider.fallbackCount);
+    out.providerTotalMs = whole(provider.totalMs);
+  }
+  return out;
 }
 
 /** Never throws: telemetry must not be able to fail a reply. */

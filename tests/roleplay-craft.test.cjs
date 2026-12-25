@@ -2,7 +2,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { classifyUserBeat, buildTurnDirective } = require('../dist/lib/providers/turnDirector');
 const { stripSpeakerLabel, stripStockCloser, closeDanglingAsterisks, polishReply } = require('../dist/lib/providers/replyPolish');
-const { planReply, buildReplyGuidance, replyProfile } = require('../dist/lib/providers/replyPolicy');
+const { planReply, buildReplyGuidance, replyProfile, rapidSizing } = require('../dist/lib/providers/replyPolicy');
 const { streamCompleteReply } = require('../dist/lib/providers/completeReply');
 const { buildSystemPrompt, cleanAssistantResponse } = require('../dist/lib/providers');
 const { ROLEPLAY_ENGINES } = require('../dist/lib/providers/engines');
@@ -195,15 +195,22 @@ test('cleanAssistantResponse applies label, closer, ceiling and format repair in
 });
 
 // -------------------------------------------------------- adaptive rhythm
-test('planReply: ceiling and token budget never move; the floor relaxes only in the adaptive arm', () => {
+test('planReply: ceiling and token budget never move; a brief light turn gets genuinely short sizing by default', () => {
   const prev = process.env.ADAPTIVE_REPLY_RHYTHM;
   delete process.env.ADAPTIVE_REPLY_RHYTHM;
   try {
     for (const engine of Object.values(ROLEPLAY_ENGINES)) {
       const p = replyProfile(engine.intelligence);
       const normalText = 'I walked over to the window and looked out at the rain for a while.';
-      // Default (control) arm: nothing changes for any user turn.
-      for (const text of ['hi', normalText, words(60)]) {
+      const rapidSize = rapidSizing(engine.intelligence);
+      // Default (adaptive ON): only a brief light turn relaxes; everything else keeps the tier range.
+      const rapidDefault = planReply(engine.intelligence, 'hi');
+      assert.equal(rapidDefault.beat, 'rapid');
+      assert.equal(rapidDefault.minWords, 6);
+      assert.equal(rapidDefault.targetWords, rapidSize.targetWords);
+      assert.ok(rapidDefault.targetWords < p.ordinaryWords);
+      assert.match(rapidDefault.instruction, /turn is brief/);
+      for (const text of [normalText, words(60)]) {
         const plan = planReply(engine.intelligence, text);
         assert.equal(plan.minWords, p.minWords);
         assert.equal(plan.targetWords, p.ordinaryWords);
@@ -211,40 +218,46 @@ test('planReply: ceiling and token budget never move; the floor relaxes only in 
         assert.equal(plan.maxTokens, p.tokens);
         assert.doesNotMatch(plan.instruction, /turn is brief/);
       }
-      // Adaptive arm.
-      const opts = { adaptiveRhythm: true };
-      const rapid = planReply(engine.intelligence, 'hi', '', opts);
-      const normal = planReply(engine.intelligence, normalText, '', opts);
-      const weighty = planReply(engine.intelligence, words(60), '', opts);
-      const steer = planReply(engine.intelligence, 'hi', 'make it rain', opts);
-      for (const plan of [rapid, normal, weighty, steer]) {
-        assert.equal(plan.maxWords, p.maxWords);
-        assert.equal(plan.maxTokens, p.tokens);
+      for (const text of ['hi', 'hey', 'thanks', 'ok']) {
+        const plan = planReply(engine.intelligence, text);
+        assert.equal(plan.maxWords, p.maxWords, 'ceiling never moves');
+        assert.equal(plan.maxTokens, p.tokens, 'token budget never moves');
+        assert.equal(plan.minWords, 6, 'a light greeting has a genuinely short floor');
+        assert.ok(plan.targetWords < p.ordinaryWords, 'a light greeting aims short');
       }
-      assert.equal(rapid.beat, 'rapid');
-      assert.equal(rapid.minWords, Math.round(p.minWords * 0.6));
-      assert.ok(rapid.minWords < p.minWords && rapid.targetWords < p.ordinaryWords && rapid.targetWords >= rapid.minWords);
-      assert.equal(normal.minWords, p.minWords);
-      assert.equal(weighty.minWords, p.minWords);
-      assert.equal(steer.minWords, p.minWords);
+      const steer = planReply(engine.intelligence, 'hi', 'make it rain');
+      assert.equal(steer.minWords, p.minWords, 'a scene steer keeps the full envelope');
+      assert.equal(steer.targetWords, p.ordinaryWords);
+      // Control arm restores the full floor on every turn.
+      const off = { adaptiveRhythm: false };
+      for (const text of ['hi', normalText, words(60)]) {
+        const plan = planReply(engine.intelligence, text, '', off);
+        assert.equal(plan.minWords, p.minWords);
+        assert.equal(plan.targetWords, p.ordinaryWords);
+        assert.doesNotMatch(plan.instruction, /turn is brief/);
+      }
     }
-    assert.ok(planReply(10, 'hi', '', { adaptiveRhythm: true }).minWords >= replyProfile(6).minWords);
-    assert.ok(planReply(10, 'hi', '', { adaptiveRhythm: true }).targetWords > planReply(6, 'hi', '', { adaptiveRhythm: true }).targetWords);
+    assert.equal(planReply(10, 'hi').targetWords, 18);
+    assert.equal(planReply(7, 'hi').targetWords, 14);
+    assert.equal(planReply(5, 'hi').targetWords, 12);
   } finally {
     if (prev === undefined) delete process.env.ADAPTIVE_REPLY_RHYTHM; else process.env.ADAPTIVE_REPLY_RHYTHM = prev;
   }
 });
 
-test('ADAPTIVE_REPLY_RHYTHM=on enables the arm globally; off and unset keep the full floor', () => {
+test('ADAPTIVE_REPLY_RHYTHM: on and unset are adaptive; off restores the full floor; split with no user id is control', () => {
   const prev = process.env.ADAPTIVE_REPLY_RHYTHM;
   try {
     const p = replyProfile(10);
     process.env.ADAPTIVE_REPLY_RHYTHM = 'on';
-    assert.equal(planReply(10, 'hi').minWords, Math.round(p.minWords * 0.6));
+    assert.equal(planReply(10, 'hi').minWords, 6);
+    assert.equal(planReply(10, 'hi').targetWords, 18);
+    delete process.env.ADAPTIVE_REPLY_RHYTHM;
+    assert.equal(planReply(10, 'hi').minWords, 6, 'adaptive rhythm is on by default');
+    assert.equal(planReply(10, 'hi').targetWords, 18);
     process.env.ADAPTIVE_REPLY_RHYTHM = 'off';
     assert.equal(planReply(10, 'hi').minWords, p.minWords);
-    delete process.env.ADAPTIVE_REPLY_RHYTHM;
-    assert.equal(planReply(10, 'hi').minWords, p.minWords);
+    assert.equal(planReply(10, 'hi').targetWords, p.ordinaryWords);
     process.env.ADAPTIVE_REPLY_RHYTHM = 'split:50';
     assert.equal(planReply(10, 'hi').minWords, p.minWords, 'a split with no user id is the control');
   } finally {
@@ -261,20 +274,37 @@ test('guidance text tells the model the truth about size on a quick beat', () =>
   assert.match(normal, /105\u2013130/);
 });
 
-test('a reply that fits the quick-beat floor is NOT padded; the same reply under the full floor still is', async () => {
-  const reply = `*She glances up from the ledger.* ${words(60)}`; // ~66 words, above the quick-beat floor (63), below the full floor (105)
-  const run = async params => {
+test('a reply that stops naturally is never padded, even below the full floor; only a provider length cutoff continues', async () => {
+  const reply = `*She glances up from the ledger.* ${words(60)}`; // ~66 words, above the quick-beat floor (6), below the full floor (105)
+  const run = async (params, finishReason = 'stop') => {
     let calls = 0;
-    const stream = async (_m, onToken, _s, p) => { calls++; const out = calls === 1 ? reply : 'Then she softens, just a little, and the whole room seems to breathe out with her.'; onToken(out); p?.onFinish?.('stop'); return out; };
+    const stream = async (_m, onToken, _s, p) => { calls++; const out = reply; onToken(out); p?.onFinish?.(finishReason); return out; };
     const result = await streamCompleteReply(stream, [{ role: 'user', content: 'hi' }], () => {}, undefined, params);
     return { calls, result };
   };
-  const rapid = planReply(10, 'hi', '', { adaptiveRhythm: true });
-  const full = planReply(10, words(20), '', { adaptiveRhythm: true });
+  const rapid = planReply(10, 'hi');
+  const full = planReply(10, words(20));
   const a = await run({ minWords: rapid.minWords, targetWords: rapid.targetWords, maxWords: rapid.maxWords, continuationMaxTokens: 160 });
   const b = await run({ minWords: full.minWords, targetWords: full.targetWords, maxWords: full.maxWords, continuationMaxTokens: 160 });
-  assert.equal(a.calls, 1, 'no top-up call for a quick beat');
-  assert.equal(b.calls, 2, 'the full floor still tops up');
+  assert.equal(a.calls, 1, 'a natural stop on a quick beat is not grown');
+  assert.equal(b.calls, 1, 'a natural stop below the full floor is not padded either');
+  assert.equal(a.result.text, reply);
+  assert.equal(b.result.text, reply);
+  assert.equal(b.result.continuations, 0);
+  // A provider-reported token cutoff below the hard ceiling still triggers bounded recovery.
+  let recoveryCalls = 0;
+  const cutoff = async (_m, onToken, _s, p) => {
+    recoveryCalls++;
+    const out = recoveryCalls === 1 ? reply : reply + ' Then she softens, just a little, and the whole room seems to breathe out.';
+    onToken(out);
+    p?.onFinish?.(recoveryCalls === 1 ? 'length' : 'stop');
+    return out;
+  };
+  const rec = await streamCompleteReply(cutoff, [{ role: 'user', content: 'hi' }], () => {}, undefined,
+    { minWords: full.minWords, targetWords: full.targetWords, maxWords: full.maxWords, continuationMaxTokens: 160 });
+  assert.equal(recoveryCalls, 2);
+  assert.equal(rec.continuations, 1);
+  assert.ok(rec.text.endsWith('breathe out.'));
 });
 
 // ---------------------------------------------------------------- prompts

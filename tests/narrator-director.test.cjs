@@ -165,12 +165,15 @@ test('narrator beats are never refused or commented on, and a bare "*Suzy says*"
   assert.match(ROLEPLAY_INPUT_RULES, /\*Suzy says\* -> write "Suzy: ..."/);
 });
 
-test('a physical hit gets a spoken-reaction note even without narrator markup', () => {
+test('a physical hit gets an optional natural-reaction note even without narrator markup', () => {
   for (const text of ['i slap her ass', '*I slap her*', 'I smack him on the arm', 'i hit her', 'tickles her ribs']) {
     const note = buildDirectorTailNote(text);
-    assert.match(note, /short spoken sound in quotes/, text);
+    assert.match(note, /may answer with a short spoken reaction in quotes or a natural reflex/, text);
+    assert.match(note, /only when the moment truly calls for it/, text);
+    assert.match(note, /not one stock sound or the same interjection every time/, text);
+    assert.match(note, /may also flinch, stay quiet, or respond steadily/, text);
   }
   for (const text of ['plain dialogue', 'that was a big hit', 'Hey *the lights die*']) {
-    assert.doesNotMatch(buildDirectorTailNote(text), /spoken sound/, text);
+    assert.doesNotMatch(buildDirectorTailNote(text), /spoken reaction|natural reflex/, text);
   }
 });

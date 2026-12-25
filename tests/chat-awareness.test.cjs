@@ -127,20 +127,21 @@ test('chat route delivers awareness through engine switches, continuation, regen
       assert.match(result.messages[0].content, /never call me darling/);
       assert.equal(result.messages[1].role, 'user');
     });
-    await t.test('forgetting memory excludes old transcript even after new turns', async () => {
+    await t.test('forgetting memory excludes summarized transcript without hiding recent replies', async () => {
       useRealCount = true;
       history = [make('user', 'The hidden museum key is under the floor.'),
         make('assistant', 'I will remember that.')];
-      // An earlier summary is now explicitly forgotten while messages remain visible.
+      // Message 1 was folded into an earlier summary; message 2 is the character's last reply.
       character.memorySummary = 'The hidden museum key is under the floor.';
+      character.summarizedThrough = 1;
       const response = await fetch(`http://127.0.0.1:${server.address().port}/chat/char/memory`, {
         method: 'PUT', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ forget: true }),
       });
       assert.equal(response.status, 200);
-      assert.deepEqual(await response.json(), { memorySummary: '', summarizedThrough: 2 });
-      assert.equal(character.recallAfterId, history[1].id);
-      assert.equal(character.recallAfterCreatedAt.getTime(), history[1].createdAt.getTime());
+      assert.deepEqual(await response.json(), { memorySummary: '', summarizedThrough: 1 });
+      assert.equal(character.recallAfterId, history[0].id);
+      assert.equal(character.recallAfterCreatedAt.getTime(), history[0].createdAt.getTime());
       recallWhere = null;
       const result = await request({ engineId: 'hazelnut', message: 'What about the museum key?' });
       assert.ok(recallWhere, 'older transcript search ran');
@@ -149,6 +150,8 @@ test('chat route delivers awareness through engine switches, continuation, regen
         { createdAt: character.recallAfterCreatedAt, id: { gt: character.recallAfterId } },
       ] });
       assert.doesNotMatch(JSON.stringify(result.messages), /under the floor/);
+      // The character's last reply remains visible to the model instead of being hidden.
+      assert.ok(result.messages.some(m => m.role === 'assistant' && m.content === 'I will remember that.'));
       assert.equal(history[0].content, 'The hidden museum key is under the floor.');
       useRealCount = false;
     });

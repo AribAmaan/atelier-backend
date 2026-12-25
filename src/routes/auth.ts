@@ -127,7 +127,7 @@ router.post("/register", asyncHandler(async (req, res) => {
 
   if (user.deletedAt) return res.status(401).json({ error: "Unable to sign in to this account." });
   const token = await createSessionToken(user.id, user.passwordHash);
-  setSessionCookie(res, token);
+  setSessionCookie(res, token, req);
 
   const frontendUrl = (process.env.FRONTEND_URL || "http://localhost:3000").split(",")[0].trim();
   issueEmailVerification(user.id, user.email, frontendUrl).catch((err) =>
@@ -207,7 +207,7 @@ router.post("/google", asyncHandler(async (req, res) => {
 
   if (user.deletedAt) return res.status(401).json({ error: "Unable to sign in to this account." });
   const token = await createSessionToken(user.id, user.passwordHash);
-  setSessionCookie(res, token);
+  setSessionCookie(res, token, req);
   return res.json({
     isNewUser: false,
     id: user.id,
@@ -309,7 +309,7 @@ router.post("/google/complete", asyncHandler(async (req, res) => {
 
   if (user.deletedAt) return res.status(401).json({ error: "Unable to sign in to this account." });
   const token = await createSessionToken(user.id, user.passwordHash);
-  setSessionCookie(res, token);
+  setSessionCookie(res, token, req);
   return res.json({
     id: user.id,
     email: user.email,
@@ -347,13 +347,13 @@ router.post("/login", asyncHandler(async (req, res) => {
 
   if (user.deletedAt) return res.status(401).json({ error: "Unable to sign in to this account." });
   const token = await createSessionToken(user.id, user.passwordHash);
-  setSessionCookie(res, token);
+  setSessionCookie(res, token, req);
 
   return res.json({ id: user.id, email: user.email, displayName: user.displayName, token });
 }));
 
-router.post("/logout", asyncHandler(async (_req, res) => {
-  clearSessionCookie(res);
+router.post("/logout", asyncHandler(async (req, res) => {
+  clearSessionCookie(res, req);
   return res.json({ ok: true });
 }));
 
@@ -371,13 +371,19 @@ router.get("/me", asyncHandler(async (req, res) => {
       username: true,
       highlights: true,
       avatarUrl: true,
+      personaName: true,
+      personaGender: true,
+      personaPronouns: true,
+      personaDetails: true,
       explicitMode: true,
       blurExplicitImages: true,
       defaultModel: true,
       preferredLanguage: true,
     },
   });
-  return res.json({ user });
+  return res.json({
+    user: user ? { ...user, personaBio: (user as any).personaDetails ?? null } : user,
+  });
 }));
 
 // PUT /api/auth/me — update the signed-in user's profile fields.
@@ -393,6 +399,36 @@ router.put("/me", asyncHandler(async (req, res) => {
   const blurExplicitImages = typeof body.blurExplicitImages === "boolean" ? body.blurExplicitImages : undefined;
   const defaultModel = typeof body.defaultModel === "string" ? body.defaultModel.trim() : undefined;
   const preferredLanguage = typeof body.preferredLanguage === "string" ? body.preferredLanguage.trim() : undefined;
+
+  // Persona fields are optional strings; null or an empty string clears them.
+  function readPersonaValue(raw: unknown, max: number): { value?: string | null; error?: string } {
+    if (raw === undefined) return {};
+    if (raw === null) return { value: null };
+    if (typeof raw !== "string") return { error: "Persona profile fields must be text." };
+    const trimmed = raw.trim();
+    if (!trimmed) return { value: null };
+    if (trimmed.length > max) return { error: `That persona field must be ${max} characters or fewer.` };
+    return { value: trimmed };
+  }
+  function readPersonaField(key: "personaName" | "personaGender" | "personaPronouns", max: number):
+    { value?: string | null; error?: string } {
+    return readPersonaValue(body[key], max);
+  }
+  const personaNameResult = readPersonaField("personaName", 80);
+  const personaGenderResult = readPersonaField("personaGender", 60);
+  const personaPronounsResult = readPersonaField("personaPronouns", 60);
+  // personaBio is the shorter alias used by the profile editor; personaDetails
+  // wins when both are supplied, and each keeps its own length limit.
+  const personaDetailsResult = body.personaDetails !== undefined
+    ? readPersonaValue(body.personaDetails, 2000)
+    : readPersonaValue(body.personaBio, 600);
+  for (const result of [personaNameResult, personaGenderResult, personaPronounsResult, personaDetailsResult]) {
+    if (result.error) return res.status(400).json({ error: result.error });
+  }
+  const personaName = personaNameResult.value;
+  const personaGender = personaGenderResult.value;
+  const personaPronouns = personaPronounsResult.value;
+  const personaDetails = personaDetailsResult.value;
 
   if (displayName !== undefined && (!displayName || displayName.length > 100)) return res.status(400).json({ error: "Display name must be 1–100 characters." });
   if (username && !/^[a-zA-Z0-9_]{3,30}$/.test(username)) return res.status(400).json({ error: "Username must be 3–30 letters, numbers, or underscores." });
@@ -413,6 +449,10 @@ router.put("/me", asyncHandler(async (req, res) => {
       ...(displayName !== undefined ? { displayName } : {}),
       ...(username !== undefined ? { username } : {}),
       ...(highlights !== undefined ? { highlights } : {}),
+      ...(personaName !== undefined ? { personaName } : {}),
+      ...(personaGender !== undefined ? { personaGender } : {}),
+      ...(personaPronouns !== undefined ? { personaPronouns } : {}),
+      ...(personaDetails !== undefined ? { personaDetails } : {}),
       ...(explicitMode !== undefined ? { explicitMode } : {}),
       ...(blurExplicitImages !== undefined ? { blurExplicitImages } : {}),
       ...(defaultModel !== undefined ? { defaultModel } : {}),
@@ -426,6 +466,10 @@ router.put("/me", asyncHandler(async (req, res) => {
       username: true,
       highlights: true,
       avatarUrl: true,
+      personaName: true,
+      personaGender: true,
+      personaPronouns: true,
+      personaDetails: true,
       explicitMode: true,
       blurExplicitImages: true,
       defaultModel: true,
@@ -433,7 +477,9 @@ router.put("/me", asyncHandler(async (req, res) => {
     },
   });
 
-  return res.json({ user: updated });
+  return res.json({
+    user: { ...updated, personaBio: (updated as any).personaDetails ?? null },
+  });
 }));
 
 // DELETE /api/auth/me — permanently delete the signed-in user's account.
@@ -445,7 +491,7 @@ router.delete("/me", asyncHandler(async (req, res) => {
 
   await prisma.user.delete({ where: { id: userId } });
 
-  clearSessionCookie(res);
+  clearSessionCookie(res, req);
   return res.json({ ok: true });
 }));
 
@@ -605,7 +651,7 @@ router.post("/reset-password", asyncHandler(async (req, res) => {
     return true;
   });
   if (!consumed) return res.status(400).json({ error: "That reset link is invalid or has expired. Request a new one." });
-  clearSessionCookie(res);
+  clearSessionCookie(res, req);
 
   return res.json({ ok: true });
 }));

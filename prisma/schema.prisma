@@ -19,6 +19,12 @@ model User {
   emailVerified       Boolean   @default(false)
   highlights          String?   @db.Text
   avatarUrl           String?
+  // The user's own roleplay persona, injected into every chat prompt so the
+  // character knows who it is talking to (name, gender/pronouns, details).
+  personaName         String?   @db.VarChar(80)
+  personaGender       String?   @db.VarChar(60)
+  personaPronouns     String?   @db.VarChar(60)
+  personaDetails      String?   @db.Text
   explicitMode        Boolean   @default(false)
   blurExplicitImages  Boolean   @default(false)
   defaultModel        String?   @default("default")
@@ -43,6 +49,8 @@ model User {
   @@index([deletedAt])
   characters          Character[]
   messages            Message[]
+  conversations       Conversation[]
+  pinnedMemories      PinnedMemory[]
   reports             Report[]    @relation("ReportsFiled")
   passwordResets      PasswordResetToken[]
   emailVerifications  EmailVerificationToken[]
@@ -114,6 +122,7 @@ model Character {
   recallAfterId      String    @default("") @db.VarChar(191) // tie-breaker for messages created at the same instant
   isExplicit         Boolean   @default(false) // whether this is an explicit/NSFW character
   roleplayNotes      String    @default("") @db.VarChar(4000) // optional scenario hooks / boundaries for mature roleplay (private)
+  voiceId            String?   @db.VarChar(64) // optional TTS voice override from the server voice catalog
   isPublic           Boolean   @default(false) // shared to the discovery gallery for other users to remix
   flagCount          Int       @default(0) // number of open reports filed against this character
   isHidden           Boolean   @default(false) // auto-hidden from Discover pending moderation review, or hidden by an admin
@@ -133,6 +142,8 @@ model Character {
   remixes            Character[] @relation("Remixes")
   createdAt          DateTime  @default(now())
   messages           Message[]
+  conversations      Conversation[]
+  pinnedMemories     PinnedMemory[]
   reports            Report[]
 
   @@index([ownerId])
@@ -140,18 +151,71 @@ model Character {
   @@index([remixOfId])
 }
 
+// One chat thread/story between a user and a character. A character can have
+// many independent conversations, each with its own message history, rolling
+// memory summary, recall cutoff and pinned memories. Character.memory* fields
+// remain as legacy defaults and are lazily copied into a default conversation.
+model Conversation {
+  id                    String    @id @default(uuid())
+  characterId           String
+  character             Character @relation(fields: [characterId], references: [id], onDelete: Cascade)
+  userId                String
+  user                  User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  title                 String    @default("New story") @db.VarChar(120)
+  memorySummary         String    @default("") @db.VarChar(8000)
+  summarizedThrough     Int       @default(0)
+  recallAfterCreatedAt  DateTime?
+  recallAfterId         String    @default("") @db.VarChar(191)
+  explicitEverUsed      Boolean   @default(false)
+  createdAt             DateTime  @default(now())
+  updatedAt             DateTime  @default(now())
+  messages              Message[]
+  pinnedMemories        PinnedMemory[]
+
+  @@index([characterId, userId, updatedAt])
+  @@index([characterId, userId, createdAt])
+}
+
 model Message {
-  id          String    @id @default(uuid())
-  characterId String
-  character   Character @relation(fields: [characterId], references: [id], onDelete: Cascade)
-  userId      String
-  user        User      @relation(fields: [userId], references: [id], onDelete: Cascade)
-  role        String // "user" | "assistant"
-  content     String    @db.Text
-  createdAt   DateTime  @default(now())
+  id             String    @id @default(uuid())
+  characterId    String
+  character      Character @relation(fields: [characterId], references: [id], onDelete: Cascade)
+  userId         String
+  user           User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  conversationId String?
+  conversation   Conversation? @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  role           String // "user" | "assistant"
+  content        String    @db.Text
+  // JSON array of alternative texts for this turn. `content` always mirrors
+  // variants[activeVariant] so legacy readers keep working. Created lazily
+  // for regenerated/swiped/edited assistant replies.
+  variantsJson   String?   @db.LongText
+  activeVariant  Int       @default(0)
+  createdAt      DateTime  @default(now())
 
   @@index([characterId, userId, createdAt])
   @@index([characterId, createdAt])
+  @@index([conversationId, createdAt])
+}
+
+// A user-curated memory the character should always keep in mind for this
+// character (optionally scoped to one conversation). Pins are injected into
+// every relevant prompt in addition to rolling summaries and semantic recall.
+model PinnedMemory {
+  id             String    @id @default(uuid())
+  characterId    String
+  character      Character @relation(fields: [characterId], references: [id], onDelete: Cascade)
+  userId         String
+  user           User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  conversationId String?
+  conversation   Conversation? @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  content        String    @db.Text
+  category       String    @default("fact") @db.VarChar(40)
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @default(now())
+
+  @@index([characterId, userId, createdAt])
+  @@index([conversationId, createdAt])
 }
 
 // One row per Razorpay order this app has created (spark-pack purchase or

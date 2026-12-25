@@ -45,7 +45,7 @@ export function stripSpeakerLabel(text: string, characterName = ""): string {
  * questions (an offer, a tour, a crossroads) and were removed from the list
  * after a false-positive audit; a missed tic is cheaper than a deleted ask.
  */
-const STOCK_CLOSERS: RegExp[] = [
+export const STOCK_CLOSERS: RegExp[] = [
   /^(?:so,?\s+|well,?\s+)?what\s+(?:would|do)\s+you\s+(?:like|want|wish)\s+to\s+(?:do|talk\s+about|try|explore)\s+(?:next|now|from\s+here)\s*\?+$/i,
   /^(?:is\s+there\s+)?anything\s+else\s+(?:i\s+can|you(?:'d|\s+would)\s+like\s+me\s+to)\b[^?]*\?+$/i,
   /^(?:please\s+)?let\s+me\s+know\s+(?:if\s+(?:you(?:'d|\s+would)\s+like\s+(?:to\s+)?(?:continue|proceed)|there(?:'s|\s+is)\s+anything\s+else)|how\s+you(?:'d|\s+would)\s+like\s+to\s+(?:proceed|continue))\b[^.!?]*[.!]?$/i,

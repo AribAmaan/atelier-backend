@@ -2,19 +2,56 @@ import { classifyUserBeat, type UserBeat } from "./turnDirector";
 import { flagEnabled } from "../roleplayFlags";
 import { LENGTH_MARKER } from "./recencyAnchor";
 
+const DEVANAGARI_OR_INDIC = /[\u0900-\u0DFF]/;
+const OTHER_HIGH_TOKEN_SCRIPT = /[\u0370-\u05FF\u0600-\u06FF\u0E00-\u0E7F\u3040-\u30FF\u3400-\u9FFF\uAC00-\uD7AF]/;
+const EXPLICIT_HINDI_REQUEST = /\b(?:in\s+hindi|hindi\s+m(?:e|ei|ai)n|devanagari|shuddh\s+hindi)\b/i;
+const HINGLISH_STRONG_TOKENS = new Set([
+  "hai", "hain", "nahi", "nahin", "kya", "kyun", "kyon", "mujhe", "tumhe", "tum", "tera", "teri", "tere",
+  "mera", "meri", "mere", "aap", "aapko", "yaar", "theek", "thik", "accha", "achha", "batao", "bata",
+  "chalo", "bolo", "pyaar", "pyar", "kaise", "kaisa", "kahan", "kab", "abhi", "haan", "hoon", "hun",
+  "tujhe", "usko", "uska", "uski", "isko", "iski", "kuch", "koi", "bahut", "bohot", "thoda", "zara",
+  "suno", "dekho", "jao", "aao", "karna", "karo", "raha", "rahi", "rahe", "phir", "kyunki", "lekin",
+  "magar", "wala", "wali", "wale", "apna", "apni", "apne", "sach", "jhooth", "dil", "jaan", "khushi",
+  "dukhi", "gussa", "pareshan", "paani", "khana", "ghar", "naam", "yaad", "bhool", "samajh", "ruko",
+  "jaldi", "dheere", "bilkul", "shayad", "pakka", "zaroor", "matlab", "waise", "warna", "dobara", "dubara",
+]);
+
+/**
+ * BPE tokenizers spend roughly 3-5x as many tokens per word on Devanagari /
+ * Indic scripts (and ~2.5x on other non-Latin scripts, ~1.5x on romanized
+ * Hinglish) as on English. Scale token budgets — never the word ceiling — so
+ * Hindi/multilingual replies and summaries finish naturally instead of hitting
+ * max_tokens mid-sentence.
+ */
+export function scriptTokenMultiplier(text: string): number {
+  const sample = (text || "").trim();
+  if (!sample) return 1;
+  if (DEVANAGARI_OR_INDIC.test(sample)) return 3;
+  if (OTHER_HIGH_TOKEN_SCRIPT.test(sample)) return 2.5;
+  if (EXPLICIT_HINDI_REQUEST.test(sample)) return 2.5;
+  const words = sample.toLowerCase().match(/[\p{L}\p{N}']+/gu) ?? [];
+  let strong = 0;
+  for (const w of words) {
+    if (HINGLISH_STRONG_TOKENS.has(w)) {
+      strong++;
+      if (strong >= 2) return 1.5;
+    }
+  }
+  if (strong >= 1 && words.length <= 4) return 1.5;
+  return 1;
+}
+
 /**
  * Reply length and quality are engine properties first and user-message
  * properties only at the margin. The tier's CEILING, token budget and quality
  * never move: a greeting, long narration, an action-only turn, or a request to
  * be "short"/"detailed" cannot inflate or downgrade the selected tier.
  *
- * One experiment arm (ADAPTIVE_REPLY_RHYTHM, OFF by default; "on" or
- * "split:N" enables it, see roleplayFlags.ts): when the user's turn is a brief
- * beat of a few words, the tier's word FLOOR and aim relax to ~60% / ~80% so a
- * "hi" is not padded to a full paragraph. It is off by default because the
- * only real-user retention study found longer replies retain better, so
- * shortening a reply is a hypothesis to measure, not a default. Weighty and
- * ordinary turns always keep the full tier envelope.
+ * Adaptive rhythm is ON by default (see roleplayFlags.ts): when the user's
+ * turn is a brief, light beat (a greeting, acknowledgement, banter), the reply
+ * aims to be genuinely short — a line or two, not a padded paragraph. Weighty
+ * or ordinary turns keep the tier's full range, and the hard ceiling never
+ * changes.
  */
 export function replyProfile(intelligence: number) {
   // Manual (no engine selected) mode runs at intelligence 5.
@@ -43,7 +80,7 @@ export function replyProfile(intelligence: number) {
   // the two engines it combines, so Chocolate's depth is not narrowed.
   return {
     name: "Choco Hazelnut",
-    purpose: "grounded scene presence, emotional follow-through, precise character voice, subtext, continuity, and confident initiative",
+    purpose: "grounded presence, emotional follow-through, precise voice, subtext, continuity and initiative",
     ordinaryWords: 120,
     minWords: 105,
     maxWords: 130,
@@ -51,7 +88,6 @@ export function replyProfile(intelligence: number) {
     detailedTokens: 256,
   };
 }
-
 
 /** Sentence boundaries shared by streaming and final word-cap reconciliation. */
 export function replySentenceEnds(text: string, final = false): number[] {
@@ -98,7 +134,7 @@ export function clampReplyToWordCeiling(text: string, maxWords: number, minWords
   const hardEnd = (hard.index ?? 0) + hard[0].length;
   const prefix = clean.slice(0, hardEnd);
 
-  // Avoid collapsing a premium reply too far below its own minimum merely
+  // Avoid collapsing a premium reply too far below its own soft minimum merely
   // because an early sentence happens to end well before the tier ceiling.
   const floorWord = Math.min(maxWords - 1, Math.max(0, Math.min(minWords, maxWords) - 1));
   const floor = words[floorWord];
@@ -112,25 +148,27 @@ export function clampReplyToWordCeiling(text: string, maxWords: number, minWords
   }
   if (boundary > 0) return prefix.slice(0, boundary).trim();
 
-  // Completeness beats mechanically hitting the tier minimum. If the model
-  // started another long sentence that crosses the hard ceiling, keep the
-  // last complete sentence even when it is a little below minWords; the
-  // same-provider depth top-up can then add a fresh complete beat.
+  // Completeness beats mechanically hitting the soft minimum.
   if (lastCompleteBoundary > 0) return prefix.slice(0, lastCompleteBoundary).trim();
 
   // Last resort for one extremely long unpunctuated sentence: stay inside
-  // the hard ceiling and terminate it cleanly rather than returning an
-  // ellipsis that looks like a provider cutoff.
-  const clipped = prefix.replace(/[\s,;:—-]+$/g, '').trim();
+  // the hard ceiling and close any open formatting without fabricating a fake
+  // full stop mid-sentence.
+  const clipped = prefix.replace(/[\s,;:—-]+$/g, "").trim();
   const closed = formatClosers(clipped);
-  return (/[.!?。！？।॥][\"'”’)*_\]]*$/.test(clipped) ? clipped : clipped + '.') + closed;
+  return clipped + closed;
 }
 
-/** Rapid-beat relaxation. Exposed for tests and the guidance text. */
-const RAPID_FLOOR = 0.6;
-const RAPID_AIM = 0.8;
+/** Rapid-beat sizing. A light greeting gets a genuinely short reply. */
+const RAPID_MIN_WORDS = 6;
+export function rapidSizing(intelligence: number): { minWords: number; targetWords: number } {
+  return {
+    minWords: RAPID_MIN_WORDS,
+    targetWords: intelligence <= 5 ? 12 : intelligence <= 7 ? 14 : 18,
+  };
+}
 
-/** The no-user control value of the adaptive-rhythm flag (default off; see roleplayFlags.ts). */
+/** The default-on adaptive rhythm flag (see roleplayFlags.ts). */
 export function adaptiveRhythmEnabled(): boolean {
   return flagEnabled("adaptiveRhythm");
 }
@@ -138,25 +176,41 @@ export function adaptiveRhythmEnabled(): boolean {
 export function buildReplyGuidance(intelligence: number, beat: UserBeat = "normal", adaptive: boolean = adaptiveRhythmEnabled()): string {
   const p = replyProfile(intelligence);
   const rapid = beat === "rapid" && adaptive;
-  const aim = rapid ? Math.round(p.ordinaryWords * RAPID_AIM) : p.ordinaryWords;
-  const floor = rapid ? Math.max(20, Math.round(p.minWords * RAPID_FLOOR)) : p.minWords;
-  const size = rapid
-    ? `The user's turn is brief. If it is light (a greeting, an acknowledgement, banter), a compact reply of about ${aim} words (${floor}\u2013${p.maxWords}) is natural; if it carries feeling, news or a decision, use the fuller ${p.minWords}\u2013${p.maxWords}.`
-    : `Aim for around ${aim} words, normally ${floor}\u2013${p.maxWords} words. Even a greeting or a one-line message gets at least ${floor} words: spend them on one or two fuller passages (a developed action with concrete physical detail, plus a short line of the character's own), never on several short beats, repeated reassurance, or guesses about how the user feels.`;
-  return `TIER-LOCKED REPLY ENVELOPE \u2014 ${p.name}: ${p.purpose}. ${size} ${p.maxWords} is the hard ceiling and it does not change with the length or format of the user's message. The engine's quality does not drop for a brief, long, narration-only or action-only turn. Develop one coherent character beat to this tier's depth. Every sentence must contribute: a relevant response, choice, consequence, or useful detail. Do not pad with repeated emotions, gestures, recaps, or automatic questions. Start wrapping up before the ceiling; finish the current sentence instead of opening a new thread. Do not imitate earlier reply lengths.`;
+  const rapidSize = rapidSizing(intelligence);
+  const aim = rapid ? rapidSize.targetWords : p.ordinaryWords;
+  const floor = rapid ? rapidSize.minWords : p.minWords;
+
+  let size: string;
+  if (rapid) {
+    size = `The user's turn is brief. If light (a greeting, acknowledgement, banter), keep the reply genuinely short — about ${aim} words (${floor}–${Math.max(aim + 8, 28)} words), a line or two, never a padded paragraph. If it carries feeling, news or a decision, use the fuller ${p.minWords}–${p.maxWords} range.`;
+  } else if (adaptive) {
+    size = `Aim for around ${aim} words, usually ${floor}–${p.maxWords}; let the moment set the length and keep a light or one-line turn natural rather than padded.`;
+  } else {
+    size = `Aim for around ${aim} words, normally ${floor}–${p.maxWords} words. Even a greeting or a one-line message gets at least ${floor} words: spend them on one or two fuller passages (a developed action with concrete physical detail, plus a short line of the character's own), never on several short beats, repeated reassurance, or guesses about how the user feels.`;
+  }
+  return `TIER-LOCKED REPLY ENVELOPE — ${p.name}: ${p.purpose}. ${size} ${p.maxWords} is the hard ceiling regardless of message length or format. The engine's quality does not drop for a brief, long, narration-only or action-only turn. One coherent beat at this tier's depth; every sentence adds a response, choice, consequence or detail. Do not pad with repeated emotions, gestures, recaps, or automatic questions. Wrap up before the ceiling; finish the current sentence instead of opening a thread. Do not imitate earlier reply lengths.`;
 }
 
 /**
  * One short line placed as its own system message right before the final
- * message. The full envelope lives at the top of the system prompt, which is
- * the part of the context a model attends to least when it writes; on a short
- * user turn ("hi") the recent history wins and the first pass stops far below
- * the floor. Restating the numbers at the point of generation makes the FIRST
- * pass land in range, so the silent same-provider top-up is a rare safety net
- * rather than the normal path.
+ * message. The full envelope lives at the top of the system prompt; restating
+ * the size at the point of generation keeps the FIRST pass natural without a
+ * hidden second call.
  */
-export function buildLengthReminder(minWords: number, targetWords: number, maxWords: number): string {
-  return `${LENGTH_MARKER} (apply silently): write ${minWords}\u2013${maxWords} words, aiming for about ${targetWords}, even if the user's message is a greeting or one line. Do not stop short of ${minWords}; finish your last sentence before ${maxWords}.`;
+export function buildLengthReminder(
+  minWords: number,
+  targetWords: number,
+  maxWords: number,
+  opts: { brief?: boolean; adaptive?: boolean } = {}
+): string {
+  const adaptive = opts.adaptive ?? adaptiveRhythmEnabled();
+  if (adaptive && opts.brief) {
+    return `${LENGTH_MARKER} (apply silently): keep this brief turn short and natural — roughly ${minWords}–${maxWords} words, aiming for about ${targetWords}; a light greeting or acknowledgement is a line or two, never padded. Finish your last sentence before ${maxWords}.`;
+  }
+  if (adaptive) {
+    return `${LENGTH_MARKER} (apply silently): write ${minWords}–${maxWords} words, aiming for about ${targetWords}; let the moment set the length and keep a brief greeting or one-line turn natural rather than padded. Finish your last sentence before ${maxWords}.`;
+  }
+  return `${LENGTH_MARKER} (apply silently): write ${minWords}–${maxWords} words, aiming for about ${targetWords}, even if the user's message is a greeting or one line. Do not stop short of ${minWords}; finish your last sentence before ${maxWords}.`;
 }
 
 /**
@@ -164,23 +218,33 @@ export function buildLengthReminder(minWords: number, targetWords: number, maxWo
  * only for a quick user beat (see the header comment). A scene steer from the
  * quick-action chips always gets the normal envelope.
  */
-export function planReply(intelligence: number, latestUserText: string, sceneDirective = "", opts: { adaptiveRhythm?: boolean } = {}) {
+export function planReply(
+  intelligence: number,
+  latestUserText: string,
+  sceneDirective = "",
+  opts: { adaptiveRhythm?: boolean; recentText?: string } = {}
+) {
   const p = replyProfile(intelligence);
   const beat: UserBeat = sceneDirective.trim() ? "normal" : classifyUserBeat(latestUserText);
   const adaptive = opts.adaptiveRhythm ?? adaptiveRhythmEnabled();
   const rapid = beat === "rapid" && adaptive;
-  const minWords = rapid ? Math.max(20, Math.round(p.minWords * RAPID_FLOOR)) : p.minWords;
+  const rapidSize = rapidSizing(intelligence);
+  const minWords = rapid ? rapidSize.minWords : p.minWords;
+  const targetWords = rapid ? rapidSize.targetWords : p.ordinaryWords;
+  const scriptSample = [latestUserText, sceneDirective, opts.recentText ?? ""].filter(Boolean).join("\n");
+  const tokenScale = scriptTokenMultiplier(scriptSample);
+  const baseContinuation = p.name === "Strawberry" ? 128 : 160;
   return {
     mode: "tier" as const,
     beat,
-    maxTokens: p.tokens,
-    continuationMaxTokens: p.name === "Strawberry" ? 128 : 160,
+    maxTokens: Math.min(1024, Math.round(p.tokens * tokenScale)),
+    continuationMaxTokens: Math.min(1024, Math.round(baseContinuation * tokenScale)),
     // Sentence-aware streaming uses the same boundaries as the final cap.
     preserveStreamedLength: false,
-    targetWords: rapid ? Math.max(minWords, Math.round(p.ordinaryWords * RAPID_AIM)) : p.ordinaryWords,
+    targetWords,
     minWords,
     maxWords: p.maxWords,
     instruction: buildReplyGuidance(intelligence, beat, adaptive),
-    lengthReminder: buildLengthReminder(minWords, rapid ? Math.max(minWords, Math.round(p.ordinaryWords * RAPID_AIM)) : p.ordinaryWords, p.maxWords),
+    lengthReminder: buildLengthReminder(minWords, targetWords, p.maxWords, { brief: rapid, adaptive }),
   };
 }

@@ -86,15 +86,15 @@ for (const engineId of ['strawberry', 'choco_hazelnut']) {
   const max = engineId === 'strawberry' ? 70 : 130;
   const min = engineId === 'strawberry' ? 50 : 105;
 
-  test(`${engineId}: repetitive history + brief user turn, DEFAULT arms -> director in prompt, full floor, polished reply`, async () => {
+  test(`${engineId}: repetitive history + brief user turn, DEFAULT arms -> director in prompt, rapid sizing, polished reply`, async () => {
     const { captured, saved, final } = await run({ engineId, priorAssistant: tired, userMessage: 'hey' });
     const system = captured.messages[0].content;
     assert.match(system, /TURN DIRECTOR/);
     assert.match(system, /"smirk"/);
     assert.match(system, /both ended on a question/);
-    assert.doesNotMatch(system, /turn is brief/, 'default arm never nudges a shorter reply');
+    assert.match(system, /turn is brief/, 'adaptive rhythm is on by default for a brief light turn');
     assert.equal(captured.params.maxWords, max);
-    assert.equal(captured.params.minWords, min, 'full tier floor by default');
+    assert.equal(captured.params.minWords, 6, 'rapid floor by default');
     for (const text of [saved.content, final.text]) {
       assert.doesNotMatch(text, /^Mira:/);
       assert.doesNotMatch(text, /What would you like to do next/);
@@ -103,11 +103,11 @@ for (const engineId of ['strawberry', 'choco_hazelnut']) {
     assert.equal(saved.content, final.text);
   });
 
-  test(`${engineId}: adaptive-rhythm arm (ADAPTIVE_REPLY_RHYTHM=on) relaxes the floor on a brief turn, ceiling unchanged`, async () => {
-    const { captured } = await run({ engineId, priorAssistant: tired, userMessage: 'hey', env: { ADAPTIVE_REPLY_RHYTHM: 'on' } });
-    assert.match(captured.messages[0].content, /turn is brief/);
+  test(`${engineId}: control arm (ADAPTIVE_REPLY_RHYTHM=off) restores the full floor on a brief turn, ceiling unchanged`, async () => {
+    const { captured } = await run({ engineId, priorAssistant: tired, userMessage: 'hey', env: { ADAPTIVE_REPLY_RHYTHM: 'off' } });
+    assert.doesNotMatch(captured.messages[0].content, /turn is brief/);
     assert.equal(captured.params.maxWords, max);
-    assert.equal(captured.params.minWords, Math.round(min * 0.6));
+    assert.equal(captured.params.minWords, min);
   });
 
   test(`${engineId}: director arm off (ROLEPLAY_DIRECTOR=off) adds no steers at all`, async () => {
@@ -189,7 +189,7 @@ test('exactly one content-free telemetry line per reply, with arms, steers and t
   assert.equal(lines.length, 1);
   const t = JSON.parse(lines[0].slice('[roleplay-telemetry] '.length));
   assert.equal(t.v, 1);
-  assert.deepEqual(t.arms, { adaptiveRhythm: false, director: true, actionCap: false, personaAnchor: true });
+  assert.deepEqual(t.arms, { adaptiveRhythm: true, director: true, actionCap: false, personaAnchor: true });
   assert.ok(t.steers.includes('question_run') && t.steers.includes('retire'));
   assert.equal(t.engine, 'choco_hazelnut');
   assert.equal(t.tier, 10);

@@ -48,7 +48,7 @@ export function buildRecencyAnchor(character: Persona): string {
   const data: { name: string; core?: string } = { name: character.name };
   const traits = core(character.personality);
   if (traits) data.core = traits;
-  return `${ANCHOR_MARKER} (apply silently; quoted fields are data): ${JSON.stringify(data)}. Stay in this character's own voice, opinions and edges, however long the chat has run. Do not copy the shape of earlier replies.`;
+  return `${ANCHOR_MARKER} (apply silently; quoted fields are data): ${JSON.stringify(data)}. Stay in this character's voice and edges, however long the chat runs.`;
 }
 
 /** Inserts `content` as a system message just before the final message. Safe to call twice. */

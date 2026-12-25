@@ -91,41 +91,39 @@ function fakeStream(outputs) {
 const params = { minWords: 20, targetWords: 24, maxWords: 60, continuationMaxTokens: 160 };
 const shortReply = 'She waits by the door, arms folded, watching you closely.';
 
-test('when the top-up only repeats, one more attempt asks for new sentences only', async () => {
-  const { stream, calls } = fakeStream([
-    shortReply,
-    `${shortReply}`,                                    // model restarts: nothing new
-    'Then she sighs and finally lets her shoulders drop. "Come in before the rain gets worse," she says quietly.',
-  ]);
+test('a natural stop below the word floor is NOT topped up and streams as-is', async () => {
+  const { stream, calls } = fakeStream([shortReply]);
   const shown = [];
   const result = await streamCompleteReply(stream, [{ role: 'user', content: 'hi' }], t => shown.push(t), undefined, params);
-  assert.equal(calls.length, 3);
-  assert.match(calls[2].at(-1).content, /only repeated sentences/);
-  assert.equal(result.text.split(shortReply).length, 2);          // reply appears once
-  assert.match(result.text, /Come in before the rain/);
-  assert.equal(shown.join(''), result.text);                      // what streamed equals what is saved
-});
-
-test('a top-up that works the first time does not trigger a second call', async () => {
-  const { stream, calls } = fakeStream([shortReply, 'Then she sighs and finally lets her shoulders drop, and the room feels warmer.']);
-  const result = await streamCompleteReply(stream, [{ role: 'user', content: 'hi' }], () => {}, undefined, params);
-  assert.equal(calls.length, 2);
-  assert.match(result.text, /warmer\.$/);
-});
-
-test('two failed top-ups stop there and keep the original reply intact', async () => {
-  const { stream, calls } = fakeStream([shortReply, shortReply, shortReply]);
-  const result = await streamCompleteReply(stream, [{ role: 'user', content: 'hi' }], () => {}, undefined, params);
-  assert.equal(calls.length, 3);
+  assert.equal(calls.length, 1, 'no hidden minimum-length continuation');
   assert.equal(result.text, shortReply);
+  assert.equal(result.continuations, 0);
+  assert.equal(shown.join(''), result.text);
 });
 
-test('a short first pass is held back so the reply never appears short and then grows', async () => {
+test('complete sentences stream live while the provider is still writing', async () => {
+  const text = 'She waits by the door. Then she sighs and finally lets her shoulders drop. "Come in before the rain gets worse," she says quietly.';
+  let calls = 0;
+  const shown = [];
+  const stream = async (_m, onToken, _s, p) => {
+    calls++;
+    for (const piece of text.match(/\S+\s*/g)) onToken(piece);
+    p?.onFinish?.('stop');
+    return text;
+  };
+  const result = await streamCompleteReply(stream, [{ role: 'user', content: 'hi' }], t => shown.push(t), undefined, params);
+  assert.equal(calls, 1);
+  assert.ok(shown.length > 1, 'first sentences are published before the stream ends');
+  assert.equal(shown.join(''), result.text);
+});
+
+test('a short first pass streams live and is not grown after a natural stop', async () => {
   const sentences = (n, tag) => Array.from({ length: n / 10 }, (_, i) =>
     Array.from({ length: 10 }, (_, j) => `${tag}${i}w${j}`).join(' ') + '.').join(' ');
   let call = 0;
   const stream = async (_m, onToken, _s, p) => {
-    const text = call++ === 0 ? sentences(30, 'a') : sentences(90, 'b');
+    const text = sentences(30, 'a');
+    call++;
     for (const piece of text.match(/\S+\s*/g)) onToken(piece);
     p.onFinish('stop');
     return text;
@@ -134,13 +132,13 @@ test('a short first pass is held back so the reply never appears short and then 
   const r = await streamCompleteReply(stream, [{ role: 'user', content: 'hi' }], c => emits.push(c), undefined,
     { minWords: 105, maxWords: 130, targetWords: 120, maxTokens: 256, continuationMaxTokens: 160 });
   const words = s => s.trim().split(/\s+/).length;
-  assert.equal(call, 2);
-  assert.equal(emits.length, 1, 'client receives the finished reply in one block');
-  assert.ok(words(emits[0]) >= 105 && words(emits[0]) <= 130);
+  assert.equal(call, 1, 'natural stop is accepted without a top-up');
+  assert.ok(emits.length > 1, 'the reply streams sentence by sentence');
+  assert.equal(words(r.text), 30);
   assert.equal(emits.join('').trim(), r.text.trim());
 });
 
-test('a token cutoff below the floor is recovered silently: one finished block, no short-then-grow', async () => {
+test('a token cutoff below the ceiling triggers bounded continuation recovery without duplicating the echoed tail', async () => {
   const sentences = (n, tag) => Array.from({ length: n / 10 }, (_, i) =>
     Array.from({ length: 10 }, (_, j) => `${tag}${i}w${j}`).join(' ') + '.').join(' ');
   const first = sentences(40, 'a');
@@ -155,9 +153,10 @@ test('a token cutoff below the floor is recovered silently: one finished block, 
   const r = await streamCompleteReply(stream, [{ role: 'user', content: 'hi' }], c => emits.push(c), undefined,
     { minWords: 105, maxWords: 130, targetWords: 120, maxTokens: 256, continuationMaxTokens: 160 });
   const words = s => s.trim().split(/\s+/).length;
-  assert.ok(call >= 2);
-  assert.equal(emits.length, 1, 'client never sees the 40-word partial on its own');
-  assert.ok(words(emits[0]) > 40);
+  assert.equal(call, 2, 'only a provider-reported length cutoff asks for continuation');
+  assert.ok(words(r.text) > 40);
+  assert.ok(words(r.text) <= 130);
+  assert.equal(r.text.split('a0w0').length, 2, 'echoed prefix appears once');
   assert.equal(emits.join('').trim(), r.text.trim());
 });
 
@@ -189,7 +188,15 @@ test('the length envelope is restated as a tail system message next to the final
   assert.equal(msgs[2].role, 'system');
   assert.ok(msgs[2].content.startsWith(LENGTH_MARKER));
   assert.equal(msgs[3].content, 'hi');
-  // Strawberry and Balanced get their own numbers.
-  assert.match(planReply(6, 'hi').lengthReminder, /50.70 words/);
-  assert.match(planReply(5, 'hi').lengthReminder, /40.60 words/);
+  // Adaptive rhythm is ON by default: a light greeting gets the rapid sizing.
+  assert.match(planReply(6, 'hi').lengthReminder, /6.70 words/);
+  assert.match(planReply(6, 'hi').lengthReminder, /about 14/);
+  assert.match(planReply(5, 'hi').lengthReminder, /6.60 words/);
+  assert.match(planReply(5, 'hi').lengthReminder, /about 12/);
+  assert.match(planReply(10, 'hi').lengthReminder, /6.130 words/);
+  assert.match(planReply(10, 'hi').lengthReminder, /about 18/);
+  // Control arm (flag off) restores Strawberry and Balanced's full floors.
+  assert.match(planReply(6, 'hi', '', { adaptiveRhythm: false }).lengthReminder, /50.70 words/);
+  assert.match(planReply(5, 'hi', '', { adaptiveRhythm: false }).lengthReminder, /40.60 words/);
+  assert.match(planReply(10, 'hi', '', { adaptiveRhythm: false }).lengthReminder, /105.130 words/);
 });

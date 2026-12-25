@@ -63,7 +63,7 @@ const RULES = [
   ['no assistant phrasing / offers of help', /no assistant phrasing, offers of help/, ALL],
   ['one question at most, not on consecutive replies', /at most one, and not at the end of consecutive replies/, ALL],
   ['proportion: quick exchange gets a light beat, charged one the fuller range (envelope sets length)', /reply envelope sets the length[\s\S]*quick exchange gets a light, quick-moving beat; a charged one earns the fuller range/, ALL],
-  ['envelope states the word floor, even for a greeting', /Even a greeting or a one-line message gets at least \d+ words/, ALL],
+  ['envelope keeps a light or one-line turn natural rather than padded', /keep a light or one-line turn natural rather than padded/, ALL],
   ['quality does not drop for a brief or long turn', /quality does not drop for a brief/, ALL],
   ['no padding with repeated emotions or automatic questions', /Do not pad with repeated emotions, gestures, recaps, or automatic questions/, ALL],
   ['hard ceiling stated', /is the hard ceiling/, ALL],
@@ -109,5 +109,19 @@ test('mature mode no longer caps description as non-graphic or excludes sex-act 
   for (const p of MATURE) {
     assert.doesNotMatch(built[p], /non-graphic/i, `old non-graphic cap still on ${p}`);
     assert.doesNotMatch(built[p], /graphic genital detail|explicit sex-act mechanics|not graphically/i, `old graphic-detail cap still on ${p}`);
+  }
+});
+
+test('ADAPTIVE_REPLY_RHYTHM=off restores the explicit word-floor guidance on every path', () => {
+  const prev = process.env.ADAPTIVE_REPLY_RHYTHM;
+  process.env.ADAPTIVE_REPLY_RHYTHM = 'off';
+  try {
+    for (const [name, cfg] of Object.entries(PATHS)) {
+      const text = prompt(cfg);
+      assert.match(text, /Even a greeting or a one-line message gets at least \d+ words/, name);
+      assert.doesNotMatch(text, /keep a light or one-line turn natural rather than padded/, name);
+    }
+  } finally {
+    if (prev === undefined) delete process.env.ADAPTIVE_REPLY_RHYTHM; else process.env.ADAPTIVE_REPLY_RHYTHM = prev;
   }
 });

@@ -4,6 +4,8 @@ import { prisma } from "../lib/db";
 import { getCurrentUserId } from "../lib/auth";
 import { checkRateLimit } from "../lib/rateLimit";
 import { draftCharacterWithFallback, listAvailableProviders } from "../lib/providers";
+import { getCatalogVoice, isCatalogVoiceId, listVoiceCatalog } from "../lib/providers/tts";
+import { userFacingError } from "../lib/userFacingErrors";
 
 
 const router = Router();
@@ -32,7 +34,57 @@ type CharacterInput = {
   scenePromptTemplate: string;
   examples: string;
   tags: string;
+  voiceId: string | null;
 };
+
+function parseVoiceIdInput(raw: unknown): { value?: string | null; error?: string } {
+  if (raw === undefined) return { value: undefined };
+  if (raw === null) return { value: null };
+  if (typeof raw !== "string") {
+    return { error: "voiceId must be a catalog voice id or null." };
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) return { value: null };
+  if (!isCatalogVoiceId(trimmed)) {
+    return { error: "That voice isn't available. Choose one from GET /api/characters/voices." };
+  }
+  return { value: trimmed };
+}
+
+const GROQ_VOICE_ALIASES: Record<string, string> = {
+  autumn: "groq-autumn",
+  diana: "groq-diana",
+  hannah: "groq-hannah",
+  austin: "groq-austin",
+  daniel: "groq-daniel",
+  troy: "groq-troy",
+};
+
+/** Short Groq voice name exposed to older clients for a Groq catalog voice. */
+function voiceAliasFor(voiceId: unknown): string {
+  if (typeof voiceId !== "string") return "";
+  const catalog = getCatalogVoice(voiceId);
+  return catalog && catalog.provider === "groq" ? catalog.providerVoiceId : "";
+}
+
+function withVoiceAlias<T extends Record<string, any>>(character: T): T & { voice: string } {
+  return { ...character, voice: voiceAliasFor(character?.voiceId) };
+}
+
+/** Accepts the simpler editor's `voice` field: a Groq name, catalog id, or empty. */
+function parseVoiceAliasInput(raw: unknown): { value?: string | null; error?: string } {
+  if (raw === undefined) return { value: undefined };
+  if (raw === null) return { value: null };
+  if (typeof raw !== "string") {
+    return { error: "voice must be a catalog voice id or Groq voice name, or null." };
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) return { value: null };
+  const alias = GROQ_VOICE_ALIASES[trimmed.toLowerCase()];
+  if (alias) return { value: alias };
+  if (isCatalogVoiceId(trimmed)) return { value: trimmed };
+  return { error: "That voice isn't available. Choose one from GET /api/characters/voices." };
+}
 
 const MAX_PROMPT_FIELD_LENGTH = 2000;
 
@@ -103,6 +155,14 @@ function parseCharacterInput(body: unknown): { data?: CharacterInput; error?: st
   const scenePromptTemplate = cleanPrompt(raw.scenePromptTemplate);
   const examples = parseExamples(raw.examples);
   const tags = parseTags(raw.tags);
+  // Strict `voiceId` keeps its catalog-only contract; the short `voice` alias
+  // is consulted only when `voiceId` is omitted.
+  const parsedVoice = raw.voiceId !== undefined
+    ? parseVoiceIdInput(raw.voiceId)
+    : parseVoiceAliasInput(raw.voice);
+  if (parsedVoice.error) {
+    return { error: parsedVoice.error };
+  }
 
   if (!name || !personality || !backstory || !greeting) {
     return { error: "Name, personality, backstory, and greeting are all required." };
@@ -124,6 +184,7 @@ function parseCharacterInput(body: unknown): { data?: CharacterInput; error?: st
       scenePromptTemplate,
       examples,
       tags,
+      voiceId: parsedVoice.value ?? null,
     },
   };
 }
@@ -183,7 +244,7 @@ router.get("/", asyncHandler(async (req, res) => {
       new Date(b.lastActivityAt).getTime() - new Date(a.lastActivityAt).getTime()
   );
 
-  return res.json({ characters: enriched });
+  return res.json({ characters: enriched.map(withVoiceAlias) });
 }));
 
 // Sharing to the public Discover gallery requires a verified email address —
@@ -214,7 +275,7 @@ router.post("/", asyncHandler(async (req, res) => {
     data: { ownerId: userId, ...parsed.data },
   });
 
-  return res.json({ character });
+  return res.json({ character: withVoiceAlias(character) });
 }));
 
 // POST /api/characters/draft — turn a one-line idea into a full character
@@ -238,9 +299,7 @@ router.post("/draft", asyncHandler(async (req, res) => {
 
   const available = await listAvailableProviders();
   if (available.length === 0) {
-    return res.status(502).json({
-      error: "No chat provider is available to draft a character right now. Fill in the form yourself instead.",
-    });
+    return res.status(502).json({ error: userFacingError("draftUnavailable") });
   }
 
   try {
@@ -248,9 +307,7 @@ router.post("/draft", asyncHandler(async (req, res) => {
     return res.json({ draft });
   } catch (err) {
     console.error(err);
-    return res.status(502).json({
-      error: "Couldn't draft a character right now. Try again, or fill in the form yourself.",
-    });
+    return res.status(502).json({ error: userFacingError("draftFailed") });
   }
 }));
 
@@ -305,7 +362,7 @@ router.post("/import", asyncHandler(async (req, res) => {
 
   return res.json({
     imported: created.length,
-    characters: created,
+    characters: created.map(withVoiceAlias),
     errors,
     ...(downgradedForVerification > 0
       ? {
@@ -367,6 +424,7 @@ router.get("/discover", asyncHandler(async (req, res) => {
       tags: true,
       isExplicit: true,
       isPublic: true,
+      voiceId: true,
       remixOfId: true,
       createdAt: true,
       owner: { select: { displayName: true } },
@@ -430,20 +488,70 @@ router.get("/discover", asyncHandler(async (req, res) => {
     const ageDays = (now - c.createdAt.getTime()) / (24 * 60 * 60 * 1000);
     const trendScore = recentMessages * 3 + remixCount * 10 - Math.min(ageDays, 30) * 0.5;
     const { _count, ...rest } = c;
-    return { ...rest, remixCount, trendScore };
+    return withVoiceAlias({ ...rest, remixCount, trendScore });
   });
 
   return res.json({ characters: withStats });
+}));
+
+// GET /api/characters/voices — server-owned catalog of TTS voices accepted by
+// character create/update. Must stay before GET "/:id".
+router.get("/voices", asyncHandler(async (req, res) => {
+  const userId = await getCurrentUserId(req);
+  if (!userId) return res.status(401).json({ error: "Not signed in." });
+  return res.json({ voices: listVoiceCatalog() });
 }));
 
 router.get("/:id", asyncHandler(async (req, res) => {
   const userId = await getCurrentUserId(req);
   if (!userId) return res.status(401).json({ error: "Not signed in." });
 
-  const character = await loadOwnedCharacter(req.params.id, userId);
-  if (!character) return res.status(404).json({ error: "Character not found." });
+  const owned = await loadOwnedCharacter(req.params.id, userId);
+  if (owned) {
+    return res.json({ character: withVoiceAlias(owned) });
+  }
 
-  return res.json({ character });
+  // Public Discover detail pages (/characters/:id) also read characters owned
+  // by other creators. Return only the safe public projection (never private
+  // memory, roleplay notes, or moderation state).
+  const publicChar = await prisma.character.findUnique({
+    where: { id: req.params.id },
+    select: {
+      id: true,
+      ownerId: true,
+      name: true,
+      tagline: true,
+      avatarEmoji: true,
+      avatarUrl: true,
+      backgroundUrl: true,
+      accentColor: true,
+      personality: true,
+      backstory: true,
+      greeting: true,
+      avatarPrompt: true,
+      scenePromptTemplate: true,
+      examples: true,
+      tags: true,
+      isExplicit: true,
+      isPublic: true,
+      isHidden: true,
+      voiceId: true,
+      remixOfId: true,
+      createdAt: true,
+      owner: { select: { displayName: true } },
+      _count: { select: { remixes: true } },
+    },
+  });
+  if (!publicChar || !publicChar.isPublic || publicChar.isHidden) {
+    return res.status(404).json({ error: "Character not found." });
+  }
+  const { _count, isHidden: _ignoredHidden, ...rest } = publicChar;
+  return res.json({
+    character: withVoiceAlias({
+      ...rest,
+      remixCount: _count?.remixes ?? 0,
+    }),
+  });
 }));
 
 router.put("/:id", asyncHandler(async (req, res) => {
@@ -473,6 +581,20 @@ router.put("/:id", asyncHandler(async (req, res) => {
   const scenePromptTemplate = cleanPrompt(body.scenePromptTemplate, existing.scenePromptTemplate ?? "");
   const examples = typeof body.examples === "string" ? parseExamples(body.examples) : existing.examples;
   const tags = typeof body.tags === "string" ? parseTags(body.tags) : existing.tags;
+  let voiceId: string | null = existing.voiceId ?? null;
+  if (body.voiceId !== undefined) {
+    const parsedVoice = parseVoiceIdInput(body.voiceId);
+    if (parsedVoice.error) {
+      return res.status(400).json({ error: parsedVoice.error });
+    }
+    voiceId = parsedVoice.value ?? null;
+  } else if (body.voice !== undefined) {
+    const parsedVoice = parseVoiceAliasInput(body.voice);
+    if (parsedVoice.error) {
+      return res.status(400).json({ error: parsedVoice.error });
+    }
+    voiceId = parsedVoice.value ?? null;
+  }
 
   if (!name || !personality || !backstory || !greeting) {
     return res.status(400).json({ error: "Name, personality, backstory, and greeting are all required." });
@@ -500,10 +622,11 @@ router.put("/:id", asyncHandler(async (req, res) => {
       scenePromptTemplate,
       examples,
       tags,
+      voiceId,
     },
   });
 
-  return res.json({ character });
+  return res.json({ character: withVoiceAlias(character) });
 }));
 
 router.delete("/:id", asyncHandler(async (req, res) => {
@@ -546,12 +669,13 @@ router.post("/:id/remix", asyncHandler(async (req, res) => {
       scenePromptTemplate: source.scenePromptTemplate,
       examples: source.examples,
       tags: source.tags,
+      voiceId: isCatalogVoiceId(source.voiceId) ? source.voiceId : null,
       isPublic: false, // the remix starts private; the user can choose to share their own copy later
       remixOfId: source.id, // lineage only — this row is otherwise a fully independent copy
     },
   });
 
-  return res.json({ character });
+  return res.json({ character: withVoiceAlias(character) });
 }));
 
 export default router;

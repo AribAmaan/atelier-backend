@@ -12,10 +12,10 @@ function withEnv(values, fn) {
   }
 }
 
-test('defaults follow the evidence: shortening and action-capping are off; director and persona anchor are on', () => {
+test('defaults follow the evidence: adaptive rhythm, director and persona anchor are on; action-capping is off', () => {
   withEnv({}, () => {
-    assert.deepEqual(resolveArms('user-1'), { adaptiveRhythm: false, director: true, actionCap: false, personaAnchor: true });
-    assert.equal(armsTag(resolveArms('user-1')), 'ar0.dr1.ac0.pa1');
+    assert.deepEqual(resolveArms('user-1'), { adaptiveRhythm: true, director: true, actionCap: false, personaAnchor: true });
+    assert.equal(armsTag(resolveArms('user-1')), 'ar1.dr1.ac0.pa1');
   });
 });
 

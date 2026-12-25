@@ -50,32 +50,88 @@ export async function verifySessionToken(token: string): Promise<{ userId: strin
   }
 }
 
-// The frontend (Netlify) and backend (Render) live on different origins, so
-// the session cookie must be sent cross-site. That requires SameSite=None
-// (which in turn requires Secure) — browsers reject SameSite=None without
-// Secure. Every deploy target here (Netlify + Render) is HTTPS, so this is
-// safe. CORS on the Express app must also set credentials:true and echo back
-// the exact frontend origin (see server.ts) for the cookie to actually be
-// stored/sent by the browser.
-const isProduction = process.env.NODE_ENV === "production";
+// The frontend (Netlify) and backend (Render) may live on different origins or
+// behind a same-origin proxy / shared custom domain.
+// - When the request is same-origin / same-site (e.g. Netlify _redirects proxy
+//   or shared root domain via COOKIE_DOMAIN), use SameSite=Lax so iPhone Safari
+//   never treats the login cookie as third-party under ITP.
+// - When called directly cross-site in production, use SameSite=None; Secure;
+//   Partitioned (CHIPS), while Bearer token auth (returned by /login, /register,
+//   and /google) remains the fallback for browsers that block third-party cookies.
+function isSameSiteRequest(req?: Request, cookieDomain?: string): boolean {
+  if (!req) return false;
+  const fetchSite = typeof req.headers["sec-fetch-site"] === "string"
+    ? req.headers["sec-fetch-site"].trim().toLowerCase()
+    : "";
+  if (fetchSite === "same-origin" || fetchSite === "same-site") return true;
+  if (fetchSite === "cross-site") return false;
 
-export function setSessionCookie(res: Response, token: string) {
-  res.cookie(COOKIE_NAME, token, {
-    httpOnly: true,
-    secure: isProduction,
-    sameSite: isProduction ? "none" : "lax",
-    path: "/",
-    maxAge: SESSION_DURATION_SECONDS * 1000,
-  });
+  const originHeader = typeof req.headers.origin === "string" ? req.headers.origin.trim() : "";
+  if (!originHeader) return false;
+  try {
+    const originHost = new URL(originHeader).hostname.toLowerCase();
+    const rawHost = (typeof req.headers["x-forwarded-host"] === "string" ? req.headers["x-forwarded-host"].split(",")[0] : req.headers.host) ?? "";
+    const reqHost = rawHost.trim().split(":")[0].toLowerCase();
+    if (reqHost && originHost === reqHost) return true;
+    if (cookieDomain) {
+      const bare = cookieDomain.replace(/^\./, "").toLowerCase();
+      if (originHost === bare || originHost.endsWith(`.${bare}`)) return true;
+    }
+  } catch {
+    return false;
+  }
+  return false;
 }
 
-export function clearSessionCookie(res: Response) {
-  res.clearCookie(COOKIE_NAME, {
+export function sessionCookieOptions(req?: Request): {
+  httpOnly: boolean;
+  secure: boolean;
+  sameSite: "lax" | "strict" | "none";
+  path: string;
+  domain?: string;
+  partitioned?: boolean;
+} {
+  const isProduction = process.env.NODE_ENV === "production";
+  const domain = process.env.COOKIE_DOMAIN?.trim() || undefined;
+  const envSameSite = process.env.COOKIE_SAME_SITE?.trim().toLowerCase();
+  const forwardedProto = typeof req?.headers["x-forwarded-proto"] === "string"
+    ? req.headers["x-forwarded-proto"].split(",")[0].trim().toLowerCase()
+    : "";
+  const isHttps = isProduction || Boolean(req?.secure) || forwardedProto === "https";
+
+  let sameSite: "lax" | "strict" | "none";
+  if (envSameSite === "lax" || envSameSite === "strict" || envSameSite === "none") {
+    sameSite = envSameSite;
+  } else if (!isProduction) {
+    sameSite = "lax";
+  } else if (isSameSiteRequest(req, domain)) {
+    sameSite = "lax";
+  } else {
+    sameSite = "none";
+  }
+
+  const secure = sameSite === "none" ? true : isHttps;
+  const partitioned = sameSite === "none" && secure ? true : undefined;
+
+  return {
     httpOnly: true,
-    secure: isProduction,
-    sameSite: isProduction ? "none" : "lax",
+    secure,
+    sameSite,
     path: "/",
-  });
+    ...(domain ? { domain } : {}),
+    ...(partitioned ? { partitioned } : {}),
+  };
+}
+
+export function setSessionCookie(res: Response, token: string, req?: Request) {
+  res.cookie(COOKIE_NAME, token, {
+    ...sessionCookieOptions(req),
+    maxAge: SESSION_DURATION_SECONDS * 1000,
+  } as any);
+}
+
+export function clearSessionCookie(res: Response, req?: Request) {
+  res.clearCookie(COOKIE_NAME, sessionCookieOptions(req) as any);
 }
 
 export async function getCurrentUserId(req: Request): Promise<string | null> {

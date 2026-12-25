@@ -12,7 +12,13 @@ export function estimateTokens(text: string): number {
   return Math.ceil(ascii / 3 + other * 1.5);
 }
 
-const STOP = new Set(("a an the and or but to of in on at for with from by as is are was were be been being it its this that these those i me my mine you your yours he she his her they them their we us our do does did have has had can could would should will shall may might must not no yes so if then than when what where why how who which just very really please tell said say know think want like about again remember earlier before after yesterday today tomorrow something anything everything nothing scene story reply answer continue naturally current moment user actions speak keep short long detailed explain detail elaborate hi hello hey okay thanks thank alright also now still there here" ).split(/\s+/));
+const STOP = new Set((
+  "a an the and or but to of in on at for with from by as is are was were be been being it its this that these those i me my mine you your yours he she his her they them their we us our do does did have has had can could would should will shall may might must not no yes so if then than when what where why how who which just very really please tell said say know think want like about again remember earlier before after yesterday today tomorrow something anything everything nothing scene story reply answer continue naturally current moment user actions speak keep short long detailed explain detail elaborate hi hello hey okay thanks thank alright also now still there here " +
+  // Common romanized Hindi / Hinglish and Devanagari function words.
+  "hai hain tha thi the hum tum aap main mein me mujhe tumhe usko isko kya kyun kyon ka ki ke ko se par aur ya bhi to hi na nahi nahin abhi phir fir kuch koi bahut bohot thoda zara ye yeh wo woh is us " +
+  "है हैं था थी थे मैं मुझे तुम तुम्हें आप हम हमें यह वह ये वो का की के को से में पर और या भी तो ही ना नहीं अब फिर कुछ कोई बहुत थोड़ा ज़रा"
+).split(/\s+/));
+const STOP_EXTRA = new Set(["ok", "okay", "yeah", "yep", "hmm", "hm", "uh", "um", "well", "go", "going", "got", "get", "make", "made", "let", "look", "looks", "feel", "feels", "need", "needs"]);
 
 export function recallTerms(text: string): string[] {
   return [...new Set((text.toLocaleLowerCase().match(/[\p{L}\p{N}][\p{L}\p{M}\p{N}'’-]*/gu) ?? [])
@@ -37,16 +43,203 @@ export function buildRecallQuery(history: Pick<HistoryMessage, "role" | "content
   return terms.slice(0, 8).join(" ");
 }
 
-const CONSTRAINT = /\b(?:never|don't|do not|must not|boundary|boundaries|allerg\w*|afraid|promise\w*|secret|prefer\w*|dislike\w*|hate|no (?:horror|violence|romance))\b/i;
+// Explicit user boundaries / constraints. English is kept verbatim from the
+// original heuristic; Hinglish and Devanagari phrasings are additive so a
+// boundary stated in the user's own language stays recall-eligible forever.
+const CONSTRAINT = new RegExp(
+  [
+    /\b(?:never|don't|do not|must not|boundary|boundaries|allerg\w*|afraid|promise\w*|secret|prefer\w*|dislike\w*|hate|no (?:horror|violence|romance))\b/,
+    /\b(?:kabhi\s+(?:bhi\s+)?(?:mat|na)|mat\s+\p{L}+|na\s+karo|nahi[n]?\s+(?:chahiye|karna|karo|bolna|bulao)|kabhi\s+nahi|mujhe\s+mat|mujhe\s+nahi|mana(?:a)?|nafrat|darr|raaz|vaada|vada|wada|shart)\b/u,
+    /(?:कभी\s*(?:भी\s*)?(?:मत|न)|मत\s+[\p{L}]+|मना|नफरत|डर|राज़|राज|वादा|नहीं\s+(?:चाहिए|करना|करो|बोलना|बुलाओ)|बिल्कुल\s+नहीं)/u,
+  ].map(re => re.source).join("|"),
+  "iu"
+);
 // Keep the character's commitments too, even when the latest turn has no
 // matching noun. Excerpts remain attributed evidence, not confirmed events.
-const COMMITMENT = /\b(?:I|we)\s+(?:promise(?:d)?|agreed|owe)\b/i;
-function relevance(content: string, terms: string[]): number {
-  const words = new Set(recallTermsAll(content));
-  return terms.reduce((score, term) => score + (words.has(term) ? 5 : 0), 0);
-}
+const COMMITMENT = new RegExp(
+  [
+    /\b(?:I|we)\s+(?:promise(?:d)?|agreed|owe)\b/,
+    /\b(?:(?:maine|main|hum|humne)\s+(?:promise|vaada|vada|wada)\s+(?:kiya|kari|ki|karke|kiya\s+tha)|(?:promise|vaada|vada|wada)\s+(?:kiya|kari|ki|karke))\b/u,
+    /(?:(?:मैंने|मैं|हमने|हम)\s*(?:वादा|प्रॉमिस)|वादा\s*(?:किया|कर|की)|(?:मैं|हम)\s+(?:वादा|प्रॉमिस))/u,
+  ].map(re => re.source).join("|"),
+  "iu"
+);
+
+// ---------------------------------------------------------------------------
+// Hybrid local semantic recall (no model call, embeddings, or new dependency)
+// ---------------------------------------------------------------------------
+// Three lightweight signals are combined:
+//   1. Exact / stemmed token overlap (strong, deterministic).
+//   2. A small curated English <-> Hinglish <-> Devanagari concept lexicon.
+//   3. Feature-hashed token + character n-gram cosine over stopword-filtered
+//      tokens, which catches morphological/paraphrase similarity without a
+//      dense embedding table. The cosine is thresholded so unrelated scenery
+//      stays at score 0 rather than leaking into excerpts.
+// ---------------------------------------------------------------------------
+
+const TOKEN_RE = /[\p{L}\p{N}][\p{L}\p{M}\p{N}'’-]*/gu;
 function recallTermsAll(text: string): string[] {
-  return text.toLocaleLowerCase().match(/[\p{L}\p{N}][\p{L}\p{M}\p{N}'’-]*/gu) ?? [];
+  return text.toLocaleLowerCase().match(TOKEN_RE) ?? [];
+}
+
+function stemToken(token: string): string {
+  let w = token.replace(/^['’\-]+|['’\-]+$/g, "");
+  if (!w) return "";
+  if (/^[\u0900-\u097F]+$/u.test(w)) return w;
+  if (!/^[a-z0-9]+$/.test(w)) return w;
+  if (w.length > 4 && w.endsWith("'s")) w = w.slice(0, -2);
+  if (w.length > 4 && w.endsWith("ies")) w = w.slice(0, -3) + "y";
+  else if (w.length > 4 && /(?:s|x|z|ch|sh)es$/.test(w)) w = w.slice(0, -2);
+  else if (w.length > 3 && w.endsWith("s") && !w.endsWith("ss") && !w.endsWith("us") && !w.endsWith("is")) w = w.slice(0, -1);
+  if (w.length > 5 && w.endsWith("ing")) w = w.slice(0, -3);
+  if (w.length > 4 && w.endsWith("ed")) w = w.slice(0, -2);
+  if (w.length > 5 && w.endsWith("ly")) w = w.slice(0, -2);
+  w = w.replace(/([b-df-hj-np-tv-z])\1$/, "$1");
+  if (w.length > 4 && w.endsWith("e")) w = w.slice(0, -1);
+  return w;
+}
+
+const CONCEPT_GROUPS: readonly (readonly string[])[] = [
+  ["water", "paani", "pani", "पानी", "जल", "jal", "drink", "drinks", "pyaas", "pyas", "प्यास", "thirsty", "thirst"],
+  ["food", "eat", "eats", "eating", "ate", "khana", "khaana", "खाना", "meal", "meals", "dinner", "lunch", "breakfast", "bhookh", "bhook", "भूख", "hungry", "snack", "snacks", "bhojan", "भोजन"],
+  ["home", "house", "ghar", "घर", "apartment", "flat", "room", "kamra", "कमरा"],
+  ["friend", "friends", "dost", "दोस्त", "dosti", "दोस्ती", "buddy", "pal"],
+  ["love", "pyaar", "pyar", "प्यार", "प्रेम", "prem", "mohabbat", "मोहब्बत", "affection", "romance"],
+  ["afraid", "scared", "fear", "fears", "darr", "dar", "डर", "frightened", "terrified"],
+  ["remember", "recall", "yaad", "याद", "memory", "forget", "bhool", "bhoolna", "भूल", "भूलना", "forgot", "forgotten"],
+  ["secret", "secrets", "raaz", "राज़", "राज", "hidden"],
+  ["promise", "promises", "promised", "vaada", "vada", "wada", "वादा", "वचन", "vachan"],
+  ["door", "doors", "darwaza", "darwaaza", "दरवाज़ा", "दरवाजा", "gate", "gateway"],
+  ["shop", "store", "dukaan", "dukan", "दुकान", "market", "bazaar", "बाज़ार", "बाजार"],
+  ["work", "job", "kaam", "काम", "naukri", "नौकरी", "office", "duty"],
+  ["happy", "happiness", "khush", "khushi", "खुश", "खुशी", "glad", "joy", "smile"],
+  ["sad", "sadness", "dukhi", "dukh", "दुखी", "दुख", "udaas", "उदास", "unhappy", "cry", "crying", "रोना"],
+  ["angry", "anger", "gussa", "गुस्सा", "naraz", "नाराज़", "नाराज", "mad", "furious"],
+  ["tired", "thak", "thaka", "thaki", "थक", "थका", "थकी", "exhausted", "sleepy"],
+  ["city", "town", "sheher", "shahar", "शहर", "nagar", "नगर"],
+  ["money", "cash", "paise", "paisa", "पैसा", "पैसे", "rupees", "rupee", "रुपये", "रुपया"],
+  ["key", "keys", "chaabi", "chabi", "चाबी", "ताली"],
+  ["map", "maps", "naksha", "नक्शा", "chart"],
+  ["rain", "rains", "raining", "baarish", "barish", "बारिश", "बरसात"],
+  ["storm", "storms", "toofan", "तूफान", "tempest"],
+  ["mother", "mom", "mum", "maa", "ma", "माँ", "मां", "मम्मी", "माता"],
+  ["father", "dad", "papa", "baap", "पिता", "पापा", "पिताजी"],
+  ["sister", "behen", "बहन", "didi", "दीदी"],
+  ["brother", "bhai", "भाई", "bhaiya", "भैया"],
+  ["station", "स्टेशन", "stop", "depot"],
+  ["ticket", "tickets", "टिकट", "tikat"],
+  ["name", "naam", "नाम"],
+  ["trouble", "problem", "pareshan", "परेशान", "pareshani", "परेशानी", "issue"],
+  ["truth", "sach", "सच", "true", "honest"],
+  ["lie", "lies", "jhooth", "jhuth", "झूठ", "liar"],
+  ["heart", "dil", "दिल", "मन", "mann", "man"],
+  ["life", "jaan", "जान", "जीवन", "zindagi", "ज़िंदगी", "जिंदगी"],
+  ["time", "waqt", "वक़्त", "समय", "samay"],
+  ["night", "raat", "रात", "evening", "tonight"],
+  ["morning", "subah", "सुबह"],
+];
+
+const CONCEPT_BY_TOKEN = new Map<string, number>();
+CONCEPT_GROUPS.forEach((group, index) => {
+  for (const word of group) {
+    const lower = word.toLocaleLowerCase();
+    CONCEPT_BY_TOKEN.set(lower, index);
+    const stemmed = stemToken(lower);
+    if (stemmed && !CONCEPT_BY_TOKEN.has(stemmed)) CONCEPT_BY_TOKEN.set(stemmed, index);
+  }
+});
+function conceptForToken(token: string): number | undefined {
+  return CONCEPT_BY_TOKEN.get(token) ?? CONCEPT_BY_TOKEN.get(stemToken(token));
+}
+
+const HASH_DIM = 1024;
+function hash32(value: string): number {
+  let h = 2166136261 >>> 0;
+  for (let i = 0; i < value.length; i++) {
+    h ^= value.charCodeAt(i);
+    h = Math.imul(h, 16777619) >>> 0;
+  }
+  return h >>> 0;
+}
+function significantTokens(tokens: string[]): string[] {
+  const result: string[] = [];
+  for (const raw of tokens) {
+    const lower = raw.toLocaleLowerCase();
+    if (lower.length < 2) continue;
+    if (STOP.has(lower) || STOP_EXTRA.has(lower)) continue;
+    const stemmed = stemToken(lower);
+    if (!stemmed || STOP.has(stemmed) || STOP_EXTRA.has(stemmed)) continue;
+    result.push(stemmed);
+  }
+  return result;
+}
+function addFeature(vector: Map<number, number>, feature: string, weight: number): void {
+  const hash = hash32(feature);
+  const index = hash & (HASH_DIM - 1);
+  const sign = (hash32(`s:${feature}`) & 1) === 0 ? 1 : -1;
+  vector.set(index, (vector.get(index) ?? 0) + sign * weight);
+}
+function featureVector(tokens: string[]): Map<number, number> {
+  const vector = new Map<number, number>();
+  for (const token of tokens) {
+    addFeature(vector, `t:${token}`, 1);
+    const padded = `^${token}$`;
+    for (let n = 3; n <= 4; n++) {
+      if (padded.length < n) continue;
+      for (let i = 0; i <= padded.length - n; i++) addFeature(vector, `c:${n}:${padded.slice(i, i + n)}`, n === 3 ? 0.55 : 0.4);
+    }
+  }
+  return vector;
+}
+/** Feature-hashed token + character n-gram cosine; returns 0..1. */
+export function hashedTokenCosine(aTokens: string[], bTokens: string[]): number {
+  const a = significantTokens(aTokens);
+  const b = significantTokens(bTokens);
+  if (a.length === 0 || b.length === 0) return 0;
+  const va = featureVector(a);
+  const vb = featureVector(b);
+  let dot = 0, na = 0, nb = 0;
+  for (const value of va.values()) na += value * value;
+  for (const value of vb.values()) nb += value * value;
+  if (na === 0 || nb === 0) return 0;
+  for (const [index, value] of va) {
+    const other = vb.get(index);
+    if (other !== undefined) dot += value * other;
+  }
+  return dot / (Math.sqrt(na) * Math.sqrt(nb));
+}
+
+function relevance(content: string, terms: string[]): number {
+  if (terms.length === 0) return 0;
+  const words = recallTermsAll(content);
+  const wordStems = new Set(words.map(stemToken).filter(Boolean));
+  const wordSet = new Set(words);
+  let score = 0;
+  for (const term of terms) {
+    const lower = term.toLocaleLowerCase();
+    const stemmed = stemToken(lower);
+    if (!stemmed) continue;
+    if (wordSet.has(lower) || wordStems.has(stemmed)) score += 5;
+  }
+  const queryTokens = terms.flatMap(term => recallTermsAll(term));
+  const queryConcepts = new Set<number>();
+  for (const token of queryTokens) {
+    const concept = conceptForToken(token);
+    if (concept !== undefined) queryConcepts.add(concept);
+  }
+  if (queryConcepts.size > 0) {
+    const contentConcepts = new Set<number>();
+    for (const token of words) {
+      const concept = conceptForToken(token);
+      if (concept !== undefined) contentConcepts.add(concept);
+    }
+    for (const concept of queryConcepts) if (contentConcepts.has(concept)) score += 4;
+  }
+  if (queryTokens.length > 0) {
+    const cosine = hashedTokenCosine(queryTokens, words);
+    if (cosine >= 0.22) score += Math.max(1, Math.round(cosine * 10));
+  }
+  return score;
 }
 function groups(messages: HistoryMessage[]): HistoryMessage[][] {
   const result: HistoryMessage[][] = [];
@@ -94,6 +287,8 @@ export function selectHazelnutContext(options: {
   targetTokens?: number;
   /** Guaranteed extra recent-history tokens beyond the protected turns (default 0: budget-only). */
   minHistoryTokens?: number;
+  /** Minimum number of recent verbatim messages to keep (never splitting a turn). */
+  minRecentMessages?: number;
 }) {
   const { history, query } = options;
   const target = options.targetTokens ?? hazelnutInputBudget();
@@ -109,6 +304,12 @@ export function selectHazelnutContext(options: {
   // Reserve some room for a callback rather than filling everything with recency.
   const recentBudget = Math.max(used, available - 450);
   while (first > 0 && used + cost(turns[first - 1]) <= recentBudget) {
+    first--;
+    used += cost(turns[first]);
+    selected = [...turns[first], ...selected];
+  }
+  const minRecentMessages = Math.max(0, options.minRecentMessages ?? 0);
+  while (first > 0 && selected.length < minRecentMessages) {
     first--;
     used += cost(turns[first]);
     selected = [...turns[first], ...selected];
@@ -146,7 +347,7 @@ export function selectHazelnutContext(options: {
   const excerpts: typeof candidates = [];
   let excerptTokens = 0;
   const seen = new Set<string>();
-  const allowance = Math.max(0, available - used);
+  const allowance = Math.max(450, available - used);
   for (const item of candidates) {
     const key = `${item.role}:${item.kind}:${item.content}`;
     if (seen.has(key) || item.score <= 0) continue;

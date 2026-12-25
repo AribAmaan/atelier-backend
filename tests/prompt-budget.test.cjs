@@ -22,6 +22,16 @@
 // History: about +45 estimated tokens for one CAST clause: no romantic/sexual contact involving a supporting character unless the
 // user directs it or the setup establishes it. It buys the removal of invented intimacy between side characters
 // (e.g. a persona "possessively" touching a newly introduced relative) that the user never asked for.
+// History: about +85 estimated tokens on the SFW paths for the adaptive-rhythm envelope wording, the concise
+// Hinglish/Hindi reply guidance, and optional (not forced) reaction guidance that replaces the physical-reflex rule.
+// It buys genuinely short replies to light greetings, clear concise answers in the user's language, and natural
+// varied reactions instead of a stock sound on every hit. Mature prompts shrank because the old non-graphic cap
+// was replaced with concise positive craft guidance, so their budgets stay unchanged.
+// History: Phase 0 compression cut every fixed-prompt budget by at least 20% from the audited baselines
+// (4826 / 4948 / 4718 / 4840 / 5147 -> 3860 / 3958 / 3774 / 3872 / 4117). The cuts remove duplicate wording
+// and tighten phrasing across craft/input/awareness/envelope/voice notes; no safety, consent, narrator,
+// perception, agency or content instruction is removed. The five budgets below now enforce that >=20% reduction.
+// Keep the fixed prompt from creeping back up: prefer removing a duplicate over raising a budget.
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { buildSystemPrompt } = require('../dist/lib/providers');
@@ -33,8 +43,8 @@ const { estimateTokens } = require('../dist/lib/hazelnutContext');
 
 const character = { name: 'Mira', personality: 'Reserved archivist who hides warmth behind dry humor.', backstory: 'Keeps the records of a coastal town.', greeting: 'The reading room is closed.', tagline: 'Archivist' };
 const BUDGETS = [
-  ['strawberry', false, true, 4740], ['strawberry', true, true, 5075],
-  ['choco_hazelnut', false, true, 4650], ['choco_hazelnut', true, true, 5400], ['choco_hazelnut', true, false, 5700],
+  ['strawberry', false, true, 3860], ['strawberry', true, true, 3958],
+  ['choco_hazelnut', false, true, 3774], ['choco_hazelnut', true, true, 3872], ['choco_hazelnut', true, false, 4117],
 ];
 for (const [engineId, explicit, compact, budget] of BUDGETS) {
   test(`fixed prompt stays within ${budget} estimated tokens: ${engineId} ${explicit ? 'mature' : 'sfw'} ${compact ? 'compact' : 'standard'}`, () => {

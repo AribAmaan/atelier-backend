@@ -4,10 +4,15 @@ const { buildDirectorTailNote, isPhysicalImpactOnPersona, endsOnOpenSpeechTag, R
 const { ROLEPLAY_CRAFT_RULES } = require('../dist/lib/providers/roleplayCraft.js');
 const { CONVERSATION_AWARENESS_RULES } = require('../dist/lib/conversationAwareness.js');
 
-test('a slap aimed at the persona asks for the spoken reflex FIRST', () => {
+test('a slap aimed at the persona asks for an optional natural reaction rather than a forced reflex', () => {
   const note = buildDirectorTailNote('*I slap her ass*', undefined, 'Abigail');
-  assert.match(note, /FIRST words of the reply/);
-  assert.match(note, /overrides the usual action-first order/);
+  assert.match(note, /may answer with a short spoken reaction in quotes or a natural reflex/);
+  assert.match(note, /only when the moment truly calls for it/);
+  assert.match(note, /not one stock sound or the same interjection every time/);
+  assert.doesNotMatch(note, /FIRST words of the reply|overrides the usual action-first order/);
+  const craft = ROLEPLAY_CRAFT_RULES;
+  assert.match(craft, /ORDER yields to the moment/);
+  assert.match(craft, /may draw a natural reaction first only when the moment truly calls for it/);
 });
 
 test('impact verbs without the persona as target do not trigger a reflex', () => {
@@ -46,7 +51,7 @@ test('behaviour is the same for any character name', () => {
     assert.equal(isPhysicalImpactOnPersona('*I slap her*', name), true, name);
     assert.equal(isPhysicalImpactOnPersona('*I slap the table*', name), false, name);
     assert.equal(isPhysicalImpactOnPersona('let\'s grab a bite', name), false, name);
-    assert.match(buildDirectorTailNote('*I smack him on the arm*', undefined, name), /FIRST words/, name);
+    assert.match(buildDirectorTailNote('*I smack him on the arm*', undefined, name), /short spoken reaction in quotes or a natural reflex/, name);
     assert.match(buildDirectorTailNote('*mira the waitress comes over and asks*', undefined, name), /speech tag with no words/, name);
   }
 });
@@ -68,4 +73,13 @@ test('prompt rules: cast is new to the scene, names are not invented, reaction o
   assert.match(ROLEPLAY_INPUT_RULES, /do not invent their past, illness/);
   assert.match(CONVERSATION_AWARENESS_RULES, /never invent a name/);
   assert.match(ROLEPLAY_CRAFT_RULES, /ORDER yields to the moment/);
+});
+
+test('reaction instructions stay optional, varied and language-aware', () => {
+  assert.match(CONVERSATION_AWARENESS_RULES, /Only when the moment truly calls for it/);
+  assert.match(CONVERSATION_AWARENESS_RULES, /Most turns are ordinary and need no exclamation or interjection/);
+  assert.match(CONVERSATION_AWARENESS_RULES, /do not reuse the same sound in consecutive replies/);
+  assert.match(CONVERSATION_AWARENESS_RULES, /natural for the language in use/);
+  assert.match(CONVERSATION_AWARENESS_RULES, /may flinch, stay quiet, or answer steadily/);
+  assert.match(CONVERSATION_AWARENESS_RULES, /never one stock sound repeated every time/);
 });

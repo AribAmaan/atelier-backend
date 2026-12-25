@@ -23,9 +23,10 @@ type Spec = { env: string; fallback: boolean; about: string };
 
 /**
  * Defaults follow the evidence available, not the intuition they replaced:
- *  - adaptiveRhythm: OFF. The only real-user retention study found longer
- *    replies correlate with retention, so shortening a reply is a hypothesis
- *    to test, not a default.
+ *  - adaptiveRhythm: ON. A brief greeting or acknowledgement deserves a
+ *    brief, natural reply instead of a padded paragraph; weighty turns still
+ *    get the full range. Set ADAPTIVE_REPLY_RHYTHM=off to restore the old
+ *    fixed-floor behavior.
  *  - actionCap: OFF. Non-verbal description correlated with retention, so
  *    limiting action beats is a hypothesis to test as well.
  *  - director: ON. It only varies form and retires stock phrases.
@@ -33,7 +34,7 @@ type Spec = { env: string; fallback: boolean; about: string };
  *    several independent studies.
  */
 export const FLAG_SPECS: Record<FlagName, Spec> = {
-  adaptiveRhythm: { env: "ADAPTIVE_REPLY_RHYTHM", fallback: false, about: "relax the word floor on a brief, light user turn" },
+  adaptiveRhythm: { env: "ADAPTIVE_REPLY_RHYTHM", fallback: true, about: "let brief, light user turns get genuinely short replies" },
   director: { env: "ROLEPLAY_DIRECTOR", fallback: true, about: "per-turn form steers (openings, closers, stock phrases, agency)" },
   actionCap: { env: "ROLEPLAY_ACTION_CAP", fallback: false, about: "cap action beats after three action-heavy replies" },
   personaAnchor: { env: "ROLEPLAY_PERSONA_ANCHOR", fallback: true, about: "short persona reminder close to the end of the context" },
