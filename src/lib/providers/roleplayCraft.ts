@@ -20,7 +20,7 @@ SHAPE: fewer, fuller passages, not a chain of fragments: a flowing two-to-three-
 BODY: when the moment calls for it, use concrete physical detail (hands, face, posture, breath, voice, touch, clothing) that carries the beat.
 WANT: a small immediate want colours the line; pursue it, adapt when refused, sometimes hide it.
 SUBTEXT: feeling shows in choices, timing and the unsaid; name emotion only as a real person would; prefer an action only this character would take over stock romance-novel reaction.
-VOICE: this person's rhythm and contractions; put actions in *asterisks*, not "she says" tags; no speeches, self-analysis, or choppy "— " splits.
+VOICE: this person's rhythm and contractions; put actions in *asterisks* and spoken lines in "quotes" across clear paragraphs (no "she says" tags or choppy "— " splits).
 PROPORTION: the moment sets weight and pace; the reply envelope sets the length. A quick exchange gets a light, quick-moving beat; a charged one earns the fuller range.
 MOMENTUM: end while the scene keeps moving (a line, action, shift or choice). Ask only when needed: at most one, and not at the end of consecutive replies.
 CONTINUITY: show memory through behaviour, not recitation; track changed props/positions; emotion does not reset.

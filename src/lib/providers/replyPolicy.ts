@@ -266,9 +266,9 @@ export function buildLengthReminder(
     return `${LENGTH_MARKER} (apply silently): keep this brief turn short and natural — roughly ${minWords}–${maxWords} words, aiming for about ${targetWords}; a light greeting or acknowledgement is a line or two, never padded. Finish your last sentence before ${maxWords}.`;
   }
   if (adaptive) {
-    return `${LENGTH_MARKER} (apply silently): write ${minWords}–${maxWords} words, aiming for about ${targetWords}; let the moment set the length and keep a brief greeting or one-line turn natural rather than padded. Finish your last sentence before ${maxWords}.`;
+    return `${LENGTH_MARKER} (apply silently): write ${minWords}–${maxWords} words, aiming for about ${targetWords} across 2–3 well-paced paragraphs separated by blank lines; put actions in *asterisks* and spoken lines in "quotes". Do not stop short of ${minWords} words on a real scene turn; finish your last sentence before ${maxWords}.`;
   }
-  return `${LENGTH_MARKER} (apply silently): write ${minWords}–${maxWords} words, aiming for about ${targetWords}, even if the user's message is a greeting or one line. Do not stop short of ${minWords}; finish your last sentence before ${maxWords}.`;
+  return `${LENGTH_MARKER} (apply silently): write ${minWords}–${maxWords} words, aiming for about ${targetWords} across 2–3 natural paragraphs separated by blank lines; put actions in *asterisks* and spoken lines in "quotes", even if the user's message is a greeting or one line. Do not stop short of ${minWords}; finish your last sentence before ${maxWords}.`;
 }
 
 /**

@@ -1087,3 +1087,31 @@ test('turnDirector catches unasterisked third-person beats, repeated gestures, o
   const petText = steers.find(s => s.id === 'pet_name_run')?.text ?? '';
   assert.match(petText, /"babe"/i);
 });
+
+// ---------------------------------------------------------------------------
+// 26. Normal turns keep the full Choco Hazelnut floor & paragraph/quote layout
+// ---------------------------------------------------------------------------
+test('normal Choco Hazelnut turns enforce the word floor and multi-paragraph quoted layout, and wall_of_text fires on single-block replies', () => {
+  const plan = planReply(10, 'mom if u dont mind *i grab her ass* you look soo good today');
+  assert.equal(plan.beat, 'normal');
+  assert.equal(plan.minWords, 105);
+  assert.match(plan.lengthReminder, /Do not stop short of 105/);
+  assert.match(plan.lengthReminder, /2\u20133/);
+  assert.match(plan.lengthReminder, /"quotes"/);
+  assert.doesNotMatch(plan.lengthReminder, /keep a brief greeting or one-line turn natural/);
+
+  const singleBlock =
+    '*She sets her fork down with a soft click and folds her hands, meeting your eyes without flinching.* ' +
+    "Ain't nothing to be ashamed of, sweetheart. I was checking on you—like I always have. " +
+    '*A slow, knowing smile curves her mouth.* And if you enjoyed the view, well... I enjoyed watching too.';
+  const steers = planTurnSteers({
+    history: [
+      { role: 'user', content: 'yeah i saw you watching me earlier today' },
+      { role: 'assistant', content: singleBlock },
+      { role: 'user', content: 'really you did not mind at all?' },
+    ],
+    latestUserText: 'really you did not mind at all?',
+    characterName: 'Abigail',
+  });
+  assert.ok(steers.some(s => s.id === 'wall_of_text'), `expected wall_of_text in ${steers.map(s => s.id)}`);
+});

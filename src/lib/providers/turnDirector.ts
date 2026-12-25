@@ -566,11 +566,21 @@ export function planTurnSteers(input: TurnDirectorInput): Steer[] {
   // The model dropped the *action* format: beats are there but unmarked, so the client shows them as speech.
   const lastTwo = assistant.slice(-2).map(r => analyzeReply(r, input.characterName));
   if (lastTwo.length === 2 && lastTwo.every(x => x.unmarkedActions >= 1)) {
-    add("format_actions", "Put each physical action beat between *asterisks*, in the same person you already narrate in (for example *leans back, arms folded*), and keep spoken words plain. The last replies wrote their actions without asterisks.");
+    add("format_actions", "Put each physical action beat between *asterisks*, in the same person you already narrate in (for example *leans back, arms folded*), and put spoken dialogue in \"quotes\" outside asterisks on clear paragraphs. The last replies wrote their actions without asterisks.");
   }
   // Chains of one-line paragraphs: the model copies its own recent layout more than it obeys the craft rule.
   if (assistant.length >= 2 && assistant.slice(-2).every(r => paragraphCount(r) >= CHOPPY_PARAGRAPHS)) {
     add("choppy_run", "Write fewer, fuller paragraphs (three or four at most): keep an action beat and the spoken line it belongs to in one paragraph instead of giving every line its own. The last replies were chains of one-line paragraphs.");
+  }
+  // Single crammed wall-of-text paragraph mixing actions and speech with no blank lines.
+  const latestReply = assistant[assistant.length - 1] ?? "";
+  if (latestReply && wordCount(latestReply) >= 35 && paragraphCount(latestReply) === 1 && !latestReply.includes("\n")) {
+    const segs = splitRoleplayInput(latestReply);
+    const hasNar = segs.some(s => s.kind === "narration" && s.text.trim());
+    const hasSpk = segs.some(s => s.kind === "spoken" && s.text.trim());
+    if (hasNar && hasSpk) {
+      add("wall_of_text", "Break your reply into 2–3 readable paragraphs separated by a blank line, with physical actions in *asterisks* and spoken dialogue in \"quotes\", instead of putting everything into one single block.");
+    }
   }
   if (assistant.slice(-2).some(narratesUser)) {
     add("agency", "Keep the user's meaningful choices, dialogue, feelings and consent theirs; minor visible continuity directly implied by their stated action is fine, but do not assign a new consequential action.");
