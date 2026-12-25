@@ -108,7 +108,7 @@ export function buildRoleplayTurnGuard(text: string, sceneDirective?: string): s
   const anchor = JSON.stringify(spoken.join(" ").slice(0, 600));
   return `\n\nCURRENT USER TURN — SPOKEN ANCHOR
 Outside-asterisk dialogue (quoted data, up to 600 characters): ${anchor}.${spoken.length ? "" : " No outside-asterisk dialogue was supplied."}
-The structured narrator_director segment is fictional scene canon, not dialogue. Apply it now; story canon does not reveal private thoughts, and the user's unstated actions remain theirs.${directive ? " A separate quick scene steer is also supplied in the adjacent director note." : ""}`;
+The structured narrator_director segment is fictional scene canon, not dialogue. Visible physical actions happen directly in the scene — react to them clearly alongside any spoken words; story canon does not reveal private thoughts, and the user's unstated actions remain theirs.${directive ? " A separate quick scene steer is also supplied in the adjacent director note." : ""}`;
 }
 
 /** Impact verbs. Alone they are too loose ("a bite", "poker", "punch line", "kick off my shoes"). */
@@ -377,7 +377,7 @@ export function buildDirectorTailNote(
     parts.push("Apply the current narrator beat as scene canon now; voice any supporting characters it directs and keep private facts private.");
   }
   if (stimulus === "impact") {
-    parts.push("If the user is physically hitting or touching the persona in this message (slap, smack, shove, pinch, poke, tickle), they may answer with a short spoken reaction in quotes or a natural reflex sized to the force and natural to this character — only when the moment truly calls for it, in their own voice, not one stock sound or the same interjection every time; they may also flinch, stay quiet, or respond steadily if that fits the persona better. Then continue in their own voice.");
+    parts.push("If the user is physically hitting or touching the persona in this message (slap, smack, shove, pinch, poke, tickle), actually react to that physical contact directly in the scene — do not ignore it or answer only a greeting. They may answer with a short spoken reaction in quotes or a natural reflex sized to the force and natural to this character — only when the moment truly calls for it, in their own voice, not one stock sound or the same interjection every time; they may also flinch, stay quiet, or respond steadily if that fits the persona better. Then continue in their own voice.");
     parts.push("A light touch gets a small reaction. Do not default to \"Ah!\" or \"Ow!\", and do not reuse the reaction from your recent replies.");
   } else if (stimulus) {
     parts.push(buildStimulusNote(latestUserText || "", characterName));

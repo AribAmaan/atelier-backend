@@ -321,7 +321,7 @@ const GESTURE_TICS: { label: string; re: RegExp; min: number }[] = [
   { label: "studying or searching your face", re: /\b(?:studi(?:es|ed)|studying)\s+you\b|\bsearch(?:es|ed|ing)\s+(?:your|their|his|her)\s+face\b/i, min: 2 },
   { label: "snorting or exhaling through nose", re: /\bsnort(?:s|ed|ing)?\b|\bexhal(?:es?|ed|ing)\s+through\s+(?:her|his|their|my)\s+nose\b/i, min: 2 },
   { label: "schooling expression", re: /\bschool(?:s|ed|ing)?\s+(?:her|his|their|my)\s+(?:expression|features|face)\b|\bbehind\s+the\s+calm\b/i, min: 2 },
-  { label: "tracing circles", re: /\btrac(?:es?|ed|ing)\s+(?:slow\s+|small\s+|idle\s+)?circles?\b/i, min: 2 },
+  { label: "tracing circles", re: /\btrac(?:es?|ed|ing)\s+(?:slow\s+|small\s+|idle\s+|lazy\s+)?circles?\b/i, min: 2 },
   { label: "flicker of something", re: /\bflicker\s+of\s+something\b|\bsomething\s+(?:soften\w*|loosen\w*|unspoken)\b/i, min: 2 },
   { label: "smile", re: /\bsmil(?:e|es|ed|ing)\b/i, min: 3 },
 ];
@@ -332,7 +332,7 @@ function gestureTics(recent: string[]): string[] {
 }
 
 // Pet adverbs/adjectives that quietly become a voice tic ("honestly" / "unhurried" in most replies).
-const FILLER_WORDS = ["honestly", "actually", "seriously", "literally", "basically", "frankly", "genuinely", "totally", "unhurried", "deliberately"];
+const FILLER_WORDS = ["honestly", "actually", "seriously", "literally", "basically", "frankly", "genuinely", "totally", "unhurried", "unbothered", "deliberately"];
 
 function fillerTics(recent: string[]): string[] {
   const window = recent.slice(-FILLER_WINDOW);

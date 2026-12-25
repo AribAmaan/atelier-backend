@@ -43,8 +43,18 @@ const pollinationsBreaker = new ProviderBreaker("Pollinations", { cooldownSecond
 // would waste a round trip on a guaranteed failure, so skip it for a while.
 const cloudflareBreaker = new ProviderBreaker("Cloudflare", { cooldownSeconds: 120, timeoutTripThreshold: 3, timeoutCooldownSeconds: 30 }, "CLOUDFLARE_IMAGE");
 const CLOUDFLARE_QUOTA_RE = /daily free allocation|neurons|\b4006\b/i;
+const POLLINATIONS_LIMIT_RE = /FREE_LIMIT|SERVICE_UNAVAILABLE|API error (?:402|503)\b/i;
 // Don't start another provider (or Pollinations retry) with less time than this left.
 const MIN_ATTEMPT_MS = 5_000;
+
+function isStorageUploadError(err: unknown): boolean {
+  const code = String((err as any)?.Code ?? (err as any)?.name ?? "");
+  const msg = err instanceof Error ? err.message : String(err);
+  return (
+    /InvalidAccessKeyId|SignatureDoesNotMatch|AccessDenied|NoSuchBucket|InvalidToken/i.test(code) ||
+    /InvalidAccessKeyId|B2 storage is not configured|B2_BUCKET_NAME is not set/i.test(msg)
+  );
+}
 
 async function withPollinationsRetry<T>(fn: (timeoutMs: number) => Promise<T>, totalMs: number, maxAttempts = 3): Promise<T> {
   const deadline = Date.now() + totalMs;
@@ -60,7 +70,7 @@ async function withPollinationsRetry<T>(fn: (timeoutMs: number) => Promise<T>, t
     } catch (err) {
       lastErr = err;
       const msg = err instanceof Error ? err.message : String(err);
-      const isRateLimit = isRateLimitError(err);
+      const isRateLimit = isRateLimitError(err) || POLLINATIONS_LIMIT_RE.test(msg);
       const isTimeout = isTimeoutError(err);
       if ((isRateLimit || isTimeout) && pollinationsBreaker.isOpen()) {
         throw err;
@@ -363,6 +373,9 @@ router.post("/:id/avatar/generate", asyncHandler(async (req, res) => {
       res.set("Retry-After", "5");
       return res.status(503).json({ error: (err as Error).message });
     }
+    if (isStorageUploadError(err)) {
+      return res.status(502).json({ error: "Image was generated, but image storage rejected the upload. Check B2 storage credentials." });
+    }
     return res.status(502).json({ error: "Avatar generation failed. Try again, or upload an image instead." });
   }
 }));
@@ -406,6 +419,9 @@ router.post("/:id/background/generate", asyncHandler(async (req, res) => {
     if ((err as any)?.status === 503 && (err as any)?.expose) {
       res.set("Retry-After", "5");
       return res.status(503).json({ error: (err as Error).message });
+    }
+    if (isStorageUploadError(err)) {
+      return res.status(502).json({ error: "Background was generated, but image storage rejected the upload. Check B2 storage credentials." });
     }
     return res.status(502).json({ error: "Background generation failed. Try again with a different prompt." });
   }
