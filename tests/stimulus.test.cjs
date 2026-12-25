@@ -100,3 +100,77 @@ test('clause-scoped negation preserves real physical actions paired with polite 
   assert.equal(isMatureSceneActive({ explicitMode: true, recentHistory: [{ role: 'user', content: 'hey babe *slap her ass*' }] }), true);
   assert.equal(isMatureSceneActive({ explicitMode: false, recentHistory: [{ role: 'user', content: '*i squeeze her ass*' }] }), false);
 });
+
+test('expanded English and Hinglish intimate/sexual physical actions trigger reactions cleanly without false positives', () => {
+  const touchCases = [
+    '*i grope her breasts*',
+    '*i kiss her neck and suck her earlobe*',
+    '*i pull down her panties*',
+    '*i unhook her bra*',
+    '*i grind against her*',
+    '*i finger her*',
+    '*i go down on her*',
+    '*i eat her out*',
+    '*i thrust into her*',
+    '*i straddle her*',
+    '*i play with her nipples*',
+    '*i spread her thighs*',
+    '*i hike up her skirt*',
+    '*i cum inside her*',
+    'main uski kamar daba raha hoon',
+    'main uske honth choom leta hoon',
+    'main uski gaand masal raha hoon',
+    'main uski chuchi choos raha hoon',
+    'main uski bra khol deta hoon',
+  ];
+  for (const text of touchCases) {
+    assert.equal(stimulus.detectStimulus(text, 'Abigail'), 'touch', text);
+  }
+
+  // Ongoing physical intimacy keeps tactile awareness active.
+  for (const text of ['*i grope her breasts*', '*i grind against her*', '*i finger her*', 'main uski gaand masal raha hoon']) {
+    const detail = stimulus.detectStimulusDetail(text, 'Abigail');
+    assert.equal(detail.kind, 'touch', text);
+    assert.equal(detail.ongoing, true, text);
+  }
+
+  // Non-physical / unrelated ordinary lines must not false-positive on short verb stems.
+  const nonStimulus = [
+    'I ridicule her jokes sometimes.',
+    'I track her down on the map.',
+    'Do not blow up her phone.',
+    'I never patronize you.',
+    'We will party at her place.',
+  ];
+  for (const text of nonStimulus) {
+    assert.equal(stimulus.detectStimulus(text, 'Abigail'), null, text);
+  }
+
+  // Mature scene gate activates in explicit mode for broad English + Hinglish sexual cues.
+  const matureCases = [
+    '*i pull down her panties*',
+    '*i kiss her breasts*',
+    '*i finger her*',
+    '*i go down on her*',
+    '*i unhook her bra*',
+    '*i play with her clit*',
+    'main uski gaand daba raha hoon',
+    'main uski chuchi choos raha hoon',
+    'main uski bra khol deta hoon',
+    'she is dripping wet and moaning',
+  ];
+  for (const content of matureCases) {
+    assert.equal(isMatureSceneActive({ explicitMode: true, recentHistory: [{ role: 'user', content }] }), true, content);
+    assert.equal(isMatureSceneActive({ explicitMode: false, recentHistory: [{ role: 'user', content }] }), false, content);
+  }
+
+  // Ordinary, medical, and private-thought lines stay false.
+  for (const content of [
+    'How was your day?',
+    'My breasts are sore after surgery.',
+    '*I imagine having sex with her.*',
+    'Do not blow me away with spoilers.',
+  ]) {
+    assert.equal(isMatureSceneActive({ explicitMode: true, recentHistory: [{ role: 'user', content }] }), false, content);
+  }
+});
