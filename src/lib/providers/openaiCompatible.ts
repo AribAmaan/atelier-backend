@@ -137,26 +137,58 @@ export function foldLateSystemMessages(messages: ChatMessage[]): ChatMessage[] {
 }
 
 // Endpoint+model pairs that rejected a late system message and accepted the
-// folded layout. Remembered so later requests skip the wasted round trip.
+// folded layout, or rejected optional repetition penalties. Remembered so
+// later requests skip the wasted round trip.
 const foldsLateSystem = new Set<string>();
+const dropsPenalties = new Set<string>();
+
+function stripPenalties(extraBody?: Record<string, unknown>): Record<string, unknown> | undefined {
+  if (!extraBody) return extraBody;
+  if (extraBody.frequency_penalty === undefined && extraBody.presence_penalty === undefined) return extraBody;
+  const { frequency_penalty: _f, presence_penalty: _p, ...rest } = extraBody;
+  return Object.keys(rest).length ? rest : undefined;
+}
 
 async function postFoldingLateSystem(
   key: string,
   messages: ChatMessage[],
-  post: (messages: ChatMessage[]) => Promise<Response>
+  post: (messages: ChatMessage[], extraBody?: Record<string, unknown>) => Promise<Response>,
+  extraBody?: Record<string, unknown>
 ): Promise<Response> {
-  if (!messages.some((m, i) => i > 0 && m.role === "system")) return post(messages);
-  if (foldsLateSystem.has(key)) return post(foldLateSystemMessages(messages));
-  const res = await post(messages);
+  const effectiveExtra = dropsPenalties.has(key) ? stripPenalties(extraBody) : extraBody;
+  const hasPenalties = Boolean(
+    effectiveExtra && (effectiveExtra.frequency_penalty !== undefined || effectiveExtra.presence_penalty !== undefined)
+  );
+  const hasLateSystem = messages.some((m, i) => i > 0 && m.role === "system");
+  const initialMessages = hasLateSystem && foldsLateSystem.has(key) ? foldLateSystemMessages(messages) : messages;
+
+  let res = await post(initialMessages, effectiveExtra);
   if (res.status !== 400) return res;
-  const detail = await readErrorBody(res.clone());
-  if (!/system/i.test(detail)) return res;
-  const retry = await post(foldLateSystemMessages(messages));
-  if (retry.ok) {
-    foldsLateSystem.add(key);
-    console.warn(`[providers] ${key} rejected a mid-conversation system message; folding it into the first system message for this endpoint.`);
+
+  let detail = await readErrorBody(res.clone());
+  if (hasPenalties && /frequency_penalty|presence_penalty|penalty/i.test(detail)) {
+    const cleanedExtra = stripPenalties(effectiveExtra);
+    const retry = await post(initialMessages, cleanedExtra);
+    if (retry.ok) {
+      dropsPenalties.add(key);
+      console.warn(`[providers] ${key} rejected repetition penalty fields; omitting them for this endpoint.`);
+      return retry;
+    }
+    res = retry;
+    if (res.status !== 400) return res;
+    detail = await readErrorBody(res.clone());
   }
-  return retry;
+
+  if (hasLateSystem && !foldsLateSystem.has(key) && /system/i.test(detail)) {
+    const finalExtra = dropsPenalties.has(key) ? stripPenalties(effectiveExtra) : effectiveExtra;
+    const retry = await post(foldLateSystemMessages(messages), finalExtra);
+    if (retry.ok) {
+      foldsLateSystem.add(key);
+      console.warn(`[providers] ${key} rejected a mid-conversation system message; folding it into the first system message for this endpoint.`);
+    }
+    return retry;
+  }
+  return res;
 }
 
 /**
@@ -223,7 +255,7 @@ export async function streamOpenAICompatibleChat(
     let res: Response;
     try {
       recordProviderAttempt();
-      res = await postFoldingLateSystem(`${baseUrl}|${model}`, messages, outgoing => fetch(`${baseUrl}/chat/completions`, {
+      res = await postFoldingLateSystem(`${baseUrl}|${model}`, messages, (outgoing, bodyExtras) => fetch(`${baseUrl}/chat/completions`, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -236,10 +268,10 @@ export async function streamOpenAICompatibleChat(
           stream: true,
           stream_options: { include_usage: true },
           max_tokens: maxTokens,
-          ...extraBody,
+          ...bodyExtras,
         }),
         signal: controller.signal,
-      }));
+      }), extraBody);
     } catch (err) {
       if (clientAborted) return "";
       if (err instanceof Error && err.name === "AbortError") {
@@ -384,16 +416,16 @@ export async function completeOpenAICompatibleChat(
     let res: Response;
     try {
       recordProviderAttempt();
-      res = await postFoldingLateSystem(`${baseUrl}|${model}`, messages, outgoing => fetch(`${baseUrl}/chat/completions`, {
+      res = await postFoldingLateSystem(`${baseUrl}|${model}`, messages, (outgoing, bodyExtras) => fetch(`${baseUrl}/chat/completions`, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
           Authorization: `Bearer ${apiKey}`,
           ...extraHeaders,
         },
-        body: JSON.stringify({ model, messages: outgoing, stream: false, max_tokens: maxTokens, ...extraBody }),
+        body: JSON.stringify({ model, messages: outgoing, stream: false, max_tokens: maxTokens, ...bodyExtras }),
         signal: controller.signal,
-      }));
+      }), extraBody);
     } catch (err) {
       if (err instanceof Error && err.name === "AbortError") {
         throw new Error(`Request to ${baseUrl} timed out after ${timeoutMs}ms.`);

@@ -91,8 +91,11 @@ async function uploadImageBufferToFolder(buffer: Buffer, folder: "avatars" | "sc
     })
   );
 
-  // Proxy URL, not the raw B2 endpoint — bucket stays private.
-  return `${getProxyUrlBase()}/api/images/${encodeURIComponent(key)}`;
+  // Proxy URL, not the raw B2 endpoint — bucket stays private. Encode each
+  // path segment instead of turning "/" into "%2F" so reverse proxies and
+  // CDNs (Netlify/Nginx/Cloudflare) never reject the path with a 404.
+  const encodedPath = key.split("/").map(encodeURIComponent).join("/");
+  return `${getProxyUrlBase()}/api/images/${encodedPath}`;
 }
 
 export async function uploadAvatarBuffer(buffer: Buffer, publicId: string): Promise<string> {

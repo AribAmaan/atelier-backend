@@ -31,11 +31,18 @@ function tokens(sentence: string): string[] {
     .filter(Boolean);
 }
 
-function jaccard(a: string[], b: string[]): number {
+function overlapStats(a: string[], b: string[]): { jaccard: number; containment: number; prefix: number } {
   const sa = new Set(a), sb = new Set(b);
   let shared = 0;
   for (const w of sa) if (sb.has(w)) shared++;
-  return shared / (sa.size + sb.size - shared || 1);
+  let prefix = 0;
+  const maxPrefix = Math.min(a.length, b.length);
+  while (prefix < maxPrefix && a[prefix] === b[prefix]) prefix++;
+  return {
+    jaccard: shared / (sa.size + sb.size - shared || 1),
+    containment: shared / (Math.min(sa.size, sb.size) || 1),
+    prefix,
+  };
 }
 
 type PieceBase = { raw: string; key: string; tokens: string[] };
@@ -62,7 +69,12 @@ type HistEntry = { key: string; tokens: string[]; min: number };
 function sameTokens(a: string[], aKey: string, b: string[], bKey: string, min: number): boolean {
   if (a.length < min || b.length < min) return false;
   if (aKey === bKey) return true;
-  return Math.min(a.length, b.length) >= 6 && jaccard(a, b) >= 0.85;
+  const shortest = Math.min(a.length, b.length);
+  if (shortest < 6) return false;
+  const { jaccard: j, containment, prefix } = overlapStats(a, b);
+  if (j >= 0.85) return true;
+  if (shortest >= 10 && (prefix >= 7 || (containment >= 0.8 && j >= 0.62))) return true;
+  return false;
 }
 
 function isTokenPrefix(prefix: string[], full: string[]): boolean {
@@ -692,12 +704,22 @@ class SentenceStage {
     for (const h of this.history) {
       // Exact repeat (respecting the entry's min-word threshold).
       if (h.tokens.length >= h.min && isTokenPrefix(completeTokenPrefix, h.tokens)) return true;
-      // Near-identical wording (Jaccard >= 0.85, both sentences >= 6 words).
+      // Near-identical wording (Jaccard >= 0.85) or trimmed copy-paste of a long
+      // prior sentence (7+ shared leading tokens or high containment + Jaccard).
       if (h.tokens.length >= 6) {
         const hSet = new Set(h.tokens);
         const cSet = new Set(completeTokenPrefix);
-        let union = new Set([...hSet, ...cSet]).size;
+        const union = new Set([...hSet, ...cSet]).size;
         if (union > 0 && hSet.size / union >= 0.85) return true;
+        if (h.tokens.length >= 10) {
+          let sharedPrefix = 0;
+          const maxPrefix = Math.min(completeTokenPrefix.length, h.tokens.length);
+          while (sharedPrefix < maxPrefix && completeTokenPrefix[sharedPrefix] === h.tokens[sharedPrefix]) sharedPrefix++;
+          // Hold while every token so far matches the start of a long prior
+          // sentence (or already matched 7+ leading tokens).
+          if (sharedPrefix >= 7 || (completeTokenPrefix.length > 0 && sharedPrefix === completeTokenPrefix.length)) return true;
+          if (union > 0 && hSet.size / union >= 0.62) return true;
+        }
       }
     }
     // Look-ahead opener of a repeated run.

@@ -83,6 +83,28 @@ test('route cleanup streams exactly the final text and saves the same reply', as
       },
     },
     {
+      name: 'trimmed copy-paste opener from prior reply dropped cleanly during live stream',
+      history: [
+        {
+          id: 'u1',
+          role: 'user',
+          content: 'Tell me what happened.',
+          createdAt: t(10),
+        },
+        {
+          id: 'a1',
+          role: 'assistant',
+          content: 'Mira steps back from the heavy oak table with a sharp, quiet breath that rattles the brass lamp. "Enough."',
+          createdAt: t(11),
+        },
+      ],
+      raw: 'Mira steps back from the heavy oak table with a sharp, quiet breath. "Go ahead then."',
+      expected: '"Go ahead then."',
+      verify(text) {
+        assert.equal(text.includes('heavy oak table'), false);
+      },
+    },
+    {
       name: 'action markup restore on quoted reply',
       history: [],
       raw: '"Come in before the rain starts." She smiles and steps aside.',
