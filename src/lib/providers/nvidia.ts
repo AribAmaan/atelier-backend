@@ -110,6 +110,13 @@ const IS_NEMOTRON_3_FAMILY = /^nvidia\/nemotron-(3|nano-3|3\.5)/.test(MODEL);
 // documents temperature 1.0 / top_p 0.95 for both).
 const IS_NEMOTRON_3_SUPER = /^nvidia\/nemotron-3(?:\.5)?-super(?:-|$)/.test(MODEL);
 
+function parseOptionalPenalty(raw: string | undefined, fallback: number): number | undefined {
+  if (raw === undefined || raw.trim() === "") return fallback;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n <= 0) return undefined;
+  return Math.min(2, n);
+}
+
 function genParamsExtraBody(params?: GenParams): Record<string, unknown> | undefined {
   const body: Record<string, unknown> = {};
 
@@ -123,6 +130,16 @@ function genParamsExtraBody(params?: GenParams): Record<string, unknown> | undef
   } else {
     if (params?.temperature !== undefined) body.temperature = params.temperature;
     if (params?.topP !== undefined) body.top_p = params.topP;
+  }
+
+  // Gentle anti-repetition penalties for roleplay replies (skipped for
+  // structured summarization/JSON drafting where params has no temperature or
+  // maxTokens). Env-tunable; set to 0 to disable.
+  if (params && (params.temperature !== undefined || params.maxTokens !== undefined)) {
+    const freqPenalty = parseOptionalPenalty(process.env.NVIDIA_FREQUENCY_PENALTY, 0.35);
+    const presPenalty = parseOptionalPenalty(process.env.NVIDIA_PRESENCE_PENALTY, 0.25);
+    if (freqPenalty !== undefined) body.frequency_penalty = freqPenalty;
+    if (presPenalty !== undefined) body.presence_penalty = presPenalty;
   }
 
   // Roleplay replies do not benefit from hidden deliberation, and hidden

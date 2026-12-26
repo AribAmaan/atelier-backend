@@ -43,18 +43,32 @@ function pieces(text: string): Piece[] {
   return out;
 }
 
-function jaccard(a: string[], b: string[]): number {
+function overlapStats(a: string[], b: string[]): { jaccard: number; containment: number; prefix: number } {
   const sa = new Set(a), sb = new Set(b);
   let shared = 0;
   for (const w of sa) if (sb.has(w)) shared++;
-  return shared / (sa.size + sb.size - shared || 1);
+  let prefix = 0;
+  const maxPrefix = Math.min(a.length, b.length);
+  while (prefix < maxPrefix && a[prefix] === b[prefix]) prefix++;
+  return {
+    jaccard: shared / (sa.size + sb.size - shared || 1),
+    containment: shared / (Math.min(sa.size, sb.size) || 1),
+    prefix,
+  };
 }
 
-/** Same sentence, ignoring case/punctuation, or an almost identical rewording. */
+/** Same sentence, ignoring case/punctuation, an almost identical rewording, or a trimmed copy of a long prior sentence. */
 function sameSentence(a: Piece, b: Piece, minTokens: number): boolean {
   if (a.tokens.length < minTokens || b.tokens.length < minTokens) return false;
   if (a.key === b.key) return true;
-  return Math.min(a.tokens.length, b.tokens.length) >= 6 && jaccard(a.tokens, b.tokens) >= 0.85;
+  const shortest = Math.min(a.tokens.length, b.tokens.length);
+  if (shortest < 6) return false;
+  const { jaccard: j, containment, prefix } = overlapStats(a.tokens, b.tokens);
+  if (j >= 0.85) return true;
+  // Catch trimmed copy-pastes from the previous reply (e.g. a 26-word opener
+  // pasted back as 20 words with the same 7+ leading words or high containment).
+  if (shortest >= 10 && (prefix >= 7 || (containment >= 0.8 && j >= 0.62))) return true;
+  return false;
 }
 
 export type RepeatOptions = {
@@ -151,6 +165,13 @@ export function dropRepeatedSentences(text: string, prior: string[] = [], opts: 
 
   if (!removed) return text;
   let result = kept.map(p => p.text).join("");
+  // If dropping a repeated mid-line dialogue tag left two quoted spoken spans
+  // glued together on the same line (`"Line one?" "Line two."`), merge them
+  // into one clean quote (`"Line one? Line two."`).
+  result = result
+    .replace(/([.!?…])"[ \t]+"/g, "$1 ")
+    .replace(/([.!?…])\u201d[ \t]+\u201c/g, "$1 ")
+    .replace(/[ \t]{2,}/g, " ");
   if (trim) result = result.trim();
   if (result.trim()) return result;
   // Safety net: a reply made only of repeats is better than an empty one.

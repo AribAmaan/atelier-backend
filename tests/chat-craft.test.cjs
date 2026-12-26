@@ -145,6 +145,8 @@ for (const engineId of ['strawberry', 'choco_hazelnut']) {
     assert.equal(messages.at(-1).role, 'user', 'final message is still the user turn');
     assert.match(messages[i].content, /"name":"Mira"/);
     assert.match(messages[i].content, /Reserved archivist/);
+    assert.match(messages[i].content, /TURN GROUNDING:/, 'tail system message reinforces strict user agency right before final turn');
+    assert.match(messages[i].content, /TURN DIRECTOR/, 'turn director steers are mirrored into the recency tail message');
     assert.equal(messages.filter(m => m.content.startsWith('CHARACTER REMINDER')).length, 1);
     assert.doesNotMatch(messages[0].content, /Character reminder \(apply silently\)/, 'no second copy in the top system message');
   });

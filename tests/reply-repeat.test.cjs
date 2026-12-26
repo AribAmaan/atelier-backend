@@ -36,6 +36,19 @@ test('lines repeated from the previous replies are dropped, short dialogue is ke
   assert.equal(dropRepeatedSentences('Haan. Sit down.', ['Haan. Sit down.']), 'Haan. Sit down.');
 });
 
+test('trimmed copy-paste openings from the prior reply are dropped, and stripped mid-quote tags merge cleanly', () => {
+  const prior = [
+    'Abigail’s head snaps sideways under the harder slap, her cheek blazing with a fresh, searing heat that sends her breath hitching in a sharp, ragged gasp. "Enough."',
+    '"There," she murmurs, voice thick and rough with that southern drawl. "Now decide."',
+  ];
+  const trimmedCopy = 'Abigail’s head snaps sideways under the harder slap, her cheek blazing as her breath hitches in a sharp, ragged gasp. "Go ahead then."';
+  assert.equal(dropRepeatedSentences(trimmedCopy, prior), '"Go ahead then."');
+
+  const gluedQuotes = '"This is what you wanted, isn\'t it?" she murmurs, voice thick and rough with that southern drawl. "Me, right here."';
+  const cleanedQuotes = dropRepeatedSentences(gluedQuotes, ['She leans in. she murmurs, voice thick and rough with that southern drawl.']);
+  assert.equal(cleanedQuotes, '"This is what you wanted, isn\'t it? Me, right here."');
+});
+
 test('Devanagari sentences are compared too', () => {
   const t = 'मैं तुम्हें कभी जाने नहीं दूँगी। चलो बैठो। मैं तुम्हें कभी जाने नहीं दूँगी।';
   assert.equal(dropRepeatedSentences(t), 'मैं तुम्हें कभी जाने नहीं दूँगी। चलो बैठो।');

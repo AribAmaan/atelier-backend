@@ -101,3 +101,46 @@ test("\"you'd always ...\" (with either apostrophe) is read as a claim about sha
     assert.ok(ids({ history, latestUserText: 'lol', knownFacts: 'Mia is a barista.' }).includes('invented_past'), apostrophe);
   }
 });
+
+test('hallucinated user touch and unilateral escalation trigger agency steer even without asterisks', () => {
+  const hallucinatedTouch = [
+    U('wow it looks so nice'),
+    A('Abigail catches her breath as your fingers brush her skin. "You like what you see?"'),
+    U('can i touch it'),
+  ];
+  assert.ok(ids({ history: hallucinatedTouch, latestUserText: 'can i touch it', characterName: 'Abigail' }).includes('agency'));
+  assert.ok(ids({ history: hallucinatedTouch, latestUserText: 'can i touch it', characterName: 'Abigail' }).includes('pace_wait_user'));
+
+  const unilateral = [
+    U('i remove my pants and stand there'),
+    A('She guides your cock straight in and sinks down onto you in one slow motion.'),
+    U('hey wait'),
+  ];
+  assert.ok(ids({ history: unilateral, latestUserText: 'hey wait', characterName: 'Abigail' }).includes('agency'));
+});
+
+test('permission asks, conditional teases, and self-prep emit pace_wait_user; normal chatter does not', () => {
+  for (const msg of ['can i touch it?', 'just say it before i start kissing u', 'i remove my pants and take my hard cock out']) {
+    const history = [U('hey'), A('She watches you quietly from across the kitchen.'), U(msg)];
+    assert.ok(ids({ history, latestUserText: msg, characterName: 'Abigail' }).includes('pace_wait_user'), msg);
+  }
+  const ordinary = [U('hi'), A('The reading room smells of salt and old paper.'), U('I think I will stay a while, if that is all right with you.')];
+  assert.ok(!ids({ history: ordinary, latestUserText: 'I think I will stay a while, if that is all right with you.' }).includes('pace_wait_user'));
+});
+
+test('non-contact turn right after a slap/contact reaction triggers no_phantom_stimulus', () => {
+  const history = [
+    U('slap her harder'),
+    A('Abigail’s head snaps sideways under the harder slap, her cheek blazing. "Watch it."'),
+    U('just say it before i start kissing u'),
+  ];
+  assert.ok(ids({ history, latestUserText: 'just say it before i start kissing u', characterName: 'Abigail' }).includes('no_phantom_stimulus'));
+
+  // When the user actually DOES slap again, no_phantom_stimulus must NOT fire.
+  const actualSlap = [
+    U('slap her'),
+    A('Abigail’s head snaps sideways under the harder slap, her cheek blazing. "Watch it."'),
+    U('i slap her cheek again'),
+  ];
+  assert.ok(!ids({ history: actualSlap, latestUserText: 'i slap her cheek again', characterName: 'Abigail' }).includes('no_phantom_stimulus'));
+});

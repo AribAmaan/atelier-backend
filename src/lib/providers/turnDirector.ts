@@ -297,7 +297,7 @@ function repeatedPhrases(recent: string[], skip: Set<string>): string[] {
   if (near.length >= RECENT_PHRASE_MIN_REPLIES) {
     out.push(...[...phraseCounts(near, skip).entries()].filter(([, n]) => n >= RECENT_PHRASE_MIN_REPLIES).map(([g]) => g));
   }
-  return collapseOverlaps([...new Set(out)]).slice(0, 2);
+  return collapseOverlaps([...new Set(out)]).slice(0, 5);
 }
 
 /** Labels of the stock reactions present in one reply (form match only). */
@@ -476,15 +476,48 @@ function inventedPast(recent: string[], known: Set<string>): boolean {
 
 /**
  * The character deciding what the USER's body does or feels ("you shiver, your
- * heart racing"). Looked for only inside the character's own narration, and
- * only for involuntary sensations or user actions, so observable detail such
- * as "your breath fogs in the cold" is not flagged.
+ * heart racing"), hallucinating user physical contact the user did not write
+ * ("as your fingers brush..."), or unilaterally forcing/escalating a major
+ * physical act ("pulling your fingers deeper inside", "sinks down onto your cock")
+ * before the user performs it. Inspected on unquoted prose (both *asterisk*
+ * narration and plain narration outside quotes) so dropping asterisks never
+ * hides an agency breach.
  */
 const USER_BODY_NARRATION =
   /\byou(?:'ve|\s+have)?\s+(?:feel|felt|feeling|shiver\w*|shudder\w*|tremble\w*|blush\w*|gasp\w*|moan\w*|whimper\w*|melt\w*|freeze|froze)\b|\byour\s+(?:heart|pulse|stomach|knees|spine|legs|mind)\b/i;
 
-function narratesUser(reply: string): boolean {
-  return splitRoleplayInput(reply).some(s => s.kind === "narration" && USER_BODY_NARRATION.test(s.text));
+const USER_TOUCH_CLAIM =
+  /\b(?:as|while|when)\s+your\s+(?:fingers?|hand|hands|palm|palms|thumb|lips?|mouth|tongue|hips?|body|cock|dick|penis|shaft|arms?|grip)\s+(?:brush|slide|slid|slip|push|press|sink|sank|rub|grab|grip|squeez|strok|trac|touch|drag|move|part|spread|enter|thrust|grind|pull|tug|cup|knead|fondl|grop|caress|pinch|slap|smack|spank|lick|suck|kiss|bit|nibbl)\w*|\bunder\s+your\s+(?:fingers?|hand|hands|palm|palms|grip|touch|slap|smack|spank)\b/i;
+
+const USER_UNILATERAL_ESCALATION =
+  /\b(?:pull(?:s|ed|ing)?|guid(?:e|es|ed|ing)|draw(?:s|n|ing)?|tug(?:s|ged|ging)?|slid(?:e|es|ing)|push(?:es|ed|ing)?|shov(?:e|es|ed|ing))\s+(?:your\s+(?:fingers?|hand|hands|cock|dick|penis|shaft|mouth|face|hips?)|you)\s+(?:deep(?:er)?\s+)?(?:in|into|inside|onto|straight\s+to)\b|\bsink(?:s|ing)?\s+(?:down\s+)?onto\s+(?:you|your\s+(?:cock|dick|penis|shaft|lap|fingers?))\b/i;
+
+const PHANTOM_PRIOR_STIMULUS =
+  /\b(?:head\s+snaps|cheek\s+blazing|back\s+seizes|under\s+the\s+(?:harder\s+)?(?:slap|smack|spank|hit|shove|grip|palm|touch)|as\s+your\s+(?:fingers?|hand|hands|palm|tongue|mouth|lips?|cock|dick|slap)\b|under\s+your\s+(?:grip|palm|hand|fingers?|slap))\b/i;
+
+const USER_PERMISSION_OR_PREP =
+  /\b(?:can|could|may|should|might|shall)\s+i\s+(?:touch|feel|grab|squeeze|kiss|lick|suck|rub|stroke|finger|fuck|enter|taste|hold|pull|slide|slip|put|take|undress|strip|spank|slap|bite|ride|mount|spread|play\s+with)\b|\b(?:before\s+i|wait\s+(?:until|till)\s+i|when\s+i|gonna|going\s+to|about\s+to)\s+(?:start\s+)?(?:kiss|touch|grab|squeeze|lick|suck|rub|finger|fuck|ride|enter|slap|spank|undress|strip|take)\w*\b|\b(?:i\s+(?:take|pull|slide|slip|peel|strip|remove|drop|unbutton|unzip|unhook|kick|push|tug|yank)\w*\s+(?:off\s+|down\s+|out\s+)?(?:my\s+)?(?:clothes?|shirt|top|pants?|jeans|shorts|boxers|briefs|underwear|panties|bra|dress|skirt|towel|robe|cock|dick|penis|shaft)|(?:take|pull)\s+my\s+(?:hard\s+)?(?:cock|dick|penis|shaft)\s+out|my\s+(?:cock|dick|penis)\s+(?:gets?|is|growing)\s+(?:hard|stiff|erect))\b/i;
+
+function narrationProse(reply: string): string {
+  const marked = splitRoleplayInput(reply).filter(s => s.kind === "narration").map(s => s.text);
+  if (marked.length > 0) return marked.join(" ");
+  // Model dropped *asterisks*: fall back to unquoted, non-question prose.
+  return sentencesOf(stripQuoted(reply)).filter(s => !/[?？]["'”’)_\]]*$/u.test(s)).join(" ");
+}
+
+function narratesUser(reply: string, precedingUserText = "", characterName = ""): boolean {
+  const prose = narrationProse(reply);
+  if (USER_BODY_NARRATION.test(prose)) return true;
+  if (USER_UNILATERAL_ESCALATION.test(prose)) {
+    // Only flag unilateral escalation when the user did not themselves write
+    // penetration/insertion/riding in the immediately preceding turn.
+    const userDidInsert = /\b(?:finger(?:s|ed|ing)?|push(?:es|ed|ing)?\s+(?:my\s+)?(?:fingers?|cock|dick|penis)|slid(?:e|es|ing)?\s+(?:my\s+)?(?:fingers?|cock|dick|penis)|enter(?:s|ed|ing)?|penetrat|fuck(?:s|ed|ing)?\s+(?:her|him|you)|inside\s+(?:her|him|you))\b/i.test(precedingUserText);
+    if (!userDidInsert) return true;
+  }
+  if (USER_TOUCH_CLAIM.test(prose) && !detectStimulus(precedingUserText, characterName)) {
+    return true;
+  }
+  return false;
 }
 
 function quoted(items: string[]): string {
@@ -585,12 +618,19 @@ export function planTurnSteers(input: TurnDirectorInput): Steer[] {
       add("wall_of_text", "Break your reply into 2–3 readable paragraphs separated by a blank line, with physical actions in *asterisks* and spoken dialogue in \"quotes\", instead of putting everything into one single block.");
     }
   }
-  if (assistant.slice(-2).some(narratesUser)) {
-    add("agency", "Keep the user's meaningful choices, dialogue, feelings and consent theirs; minor visible continuity directly implied by their stated action is fine, but do not assign a new consequential action.");
+  const recentAssistantPairs: { reply: string; priorUser: string }[] = [];
+  for (let i = 0; i < turns.length; i++) {
+    if (turns[i].role === "assistant" && turns[i].content.trim()) {
+      const priorUser = i > 0 && turns[i - 1].role === "user" ? turns[i - 1].content : "";
+      recentAssistantPairs.push({ reply: turns[i].content, priorUser });
+    }
+  }
+  if (recentAssistantPairs.slice(-2).some(p => narratesUser(p.reply, p.priorUser, input.characterName))) {
+    add("agency", "Keep the user's meaningful choices, dialogue, feelings and consent theirs: NEVER narrate the user touching, grabbing, fingering, kissing, or moving unless the user explicitly wrote that action in their latest message, and NEVER jump ahead to insert fingers, initiate penetration, or perform the next major physical step on your own — react only to what the user just did and leave the next move to them.");
   }
 
   const skip = new Set(normTokens(input.characterName ?? ""));
-  const retire = [...stockTics(assistant), ...gestureTics(assistant), ...fillerTics(assistant), ...repeatedPhrases(assistant, skip)].slice(0, 7);
+  const retire = [...stockTics(assistant), ...gestureTics(assistant), ...fillerTics(assistant), ...repeatedPhrases(assistant, skip)].slice(0, 10);
   if (retire.length) add("retire", `Retire for now (used too often): ${quoted(retire)}. Use something specific to this moment instead.`);
 
   const petNames = petNameTics(assistant, skip);
@@ -623,8 +663,17 @@ export function planTurnSteers(input: TurnDirectorInput): Steer[] {
       add("direct_question", "The user asked a direct question. Answer it plainly in the first line or two, in character, before anything else; do not deflect or answer with another question.");
     }
     const rawBeat = classifyUserBeat(input.latestUserText);
+    const hasStimulus = Boolean(detectStimulus(input.latestUserText, input.characterName));
+    if (!hasStimulus) {
+      if (latestReply && PHANTOM_PRIOR_STIMULUS.test(narrationProse(latestReply))) {
+        add("no_phantom_stimulus", "The user's latest message did NOT repeat the previous slap or physical touch. React ONLY to what the user just wrote now — never replay or copy the previous turn's physical reaction.");
+      }
+      if (USER_PERMISSION_OR_PREP.test(input.latestUserText ?? "")) {
+        add("pace_wait_user", "The user has NOT performed the next physical act yet (they only asked, teased, or prepared). Do NOT narrate their fingers, hands, mouth, or body touching or entering the character, and do NOT jump ahead to initiate the next major physical act yourself — react to what they just said or revealed, invite or position if fitting, and wait for their next turn.");
+      }
+    }
     const suppressBrief = input.replyLength === "detailed";
-    const beat = rawBeat === "rapid" && (suppressBrief || detectStimulus(input.latestUserText, input.characterName)) ? "normal" : rawBeat;
+    const beat = rawBeat === "rapid" && (suppressBrief || hasStimulus) ? "normal" : rawBeat;
     if (beat === "rapid" && input.adaptiveRhythm) {
       add("brief_beat", "The user\u2019s turn is brief. If it is light (a greeting, an acknowledgement, banter) a compact reply fits and needs no padding; if it carries feeling, news or a decision, answer it fully.");
     } else if (beat === "weighty") {

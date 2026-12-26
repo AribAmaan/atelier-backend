@@ -1505,7 +1505,6 @@ router.post("/:characterId", asyncHandler(async (req, res) => {
   genParams.minWords = replyPlan.minWords;
   genParams.maxWords = replyPlan.maxWords;
   chatMessages[0].content += `\n\n${replyPlan.instruction}`;
-  const tailNote = [tailAnchor, anchorMode === "tail" ? replyPlan.lengthReminder : ""].filter(Boolean).join("\n");
   const turnSteers = arms.director
     ? planTurnSteers({ history: relevant, latestUserText, characterName: character.name, sceneDirective,
         knownFacts: [
@@ -1516,9 +1515,24 @@ router.post("/:characterId", asyncHandler(async (req, res) => {
         ].filter(Boolean).join(" "),
         adaptiveRhythm: arms.adaptiveRhythm, actionCap: arms.actionCap, replyLength })
     : [];
+  const formattedTurnSteers = formatTurnSteers(turnSteers);
+  const tailAgencyNote = lastIsUserTurn && !sceneDirective
+    ? "TURN GROUNDING: React strictly to what the user ACTUALLY said or did in their final message below — never narrate user touches or actions they only asked or talked about, never replay a physical hit or contact from an earlier turn, and never skip ahead to perform the next major physical step on your own; leave the next move to the user."
+    : "";
+  // Mirror per-turn steers + strict user-agency grounding into the recency
+  // tail message (right before the final user turn) so smaller/MoE models obey
+  // them instead of copying the last 2 assistant messages over a distant top-of-
+  // prompt system rule.
+  const tailNote = [
+    tailAnchor,
+    anchorMode === "tail" ? replyPlan.lengthReminder : "",
+    anchorMode === "tail" ? tailAgencyNote : "",
+    anchorMode === "tail" && formattedTurnSteers ? formattedTurnSteers.trim() : "",
+  ].filter(Boolean).join("\n");
   const inputTurnGuard = buildAwarenessTurnGuard(relevant) +
     (lastIsUserTurn ? buildRoleplayTurnGuard(directorInput, sceneDirective) : buildRoleplayTurnGuard("", sceneDirective)) +
-    formatTurnSteers(turnSteers);
+    (anchorMode === "system" && tailAgencyNote ? `\n\n${tailAgencyNote}` : "") +
+    formattedTurnSteers;
   const rawDirectorTailNote = buildDirectorTailNote(directorInput, sceneDirective, character.name, priorForHandoff);
   // Keep length, paragraph breaks, and 3rd-person POV active right at the final
   // system message when a director/stimulus note is present on a full-length turn.
