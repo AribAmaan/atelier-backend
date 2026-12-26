@@ -517,6 +517,8 @@ export type TurnDirectorInput = {
    * retention, so limiting it is a hypothesis to test.
    */
   actionCap?: boolean;
+  /** User-selected reply length preference. Detailed/Novella suppresses brief_beat. */
+  replyLength?: "short" | "balanced" | "detailed";
 };
 
 export type Steer = { id: string; text: string };
@@ -621,7 +623,8 @@ export function planTurnSteers(input: TurnDirectorInput): Steer[] {
       add("direct_question", "The user asked a direct question. Answer it plainly in the first line or two, in character, before anything else; do not deflect or answer with another question.");
     }
     const rawBeat = classifyUserBeat(input.latestUserText);
-    const beat = rawBeat === "rapid" && detectStimulus(input.latestUserText, input.characterName) ? "normal" : rawBeat;
+    const suppressBrief = input.replyLength === "detailed";
+    const beat = rawBeat === "rapid" && (suppressBrief || detectStimulus(input.latestUserText, input.characterName)) ? "normal" : rawBeat;
     if (beat === "rapid" && input.adaptiveRhythm) {
       add("brief_beat", "The user\u2019s turn is brief. If it is light (a greeting, an acknowledgement, banter) a compact reply fits and needs no padding; if it carries feeling, news or a decision, answer it fully.");
     } else if (beat === "weighty") {

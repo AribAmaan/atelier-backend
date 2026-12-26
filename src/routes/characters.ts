@@ -647,7 +647,26 @@ router.get("/:id", asyncHandler(async (req, res) => {
 
   const owned = await loadOwnedCharacter(req.params.id, userId);
   if (owned) {
-    return res.json({ character: withVoiceAlias(owned) });
+    let likedByMe = false;
+    const likeDelegate = (prisma as any).characterLike;
+    if (likeDelegate && typeof likeDelegate.findUnique === "function") {
+      try {
+        const existingLike = await likeDelegate.findUnique({
+          where: { characterId_userId: { characterId: owned.id, userId } },
+        });
+        likedByMe = Boolean(existingLike);
+      } catch {
+        // Non-fatal on partial test doubles.
+      }
+    }
+    return res.json({
+      character: withVoiceAlias({
+        ...owned,
+        likeCount: typeof (owned as any).likeCount === "number" ? (owned as any).likeCount : 0,
+        chatCount: typeof (owned as any).chatCount === "number" ? (owned as any).chatCount : 0,
+        likedByMe,
+      }),
+    });
   }
 
   // Public Discover detail pages (/characters/:id) also read characters owned
@@ -834,6 +853,40 @@ router.post("/:id/remix", asyncHandler(async (req, res) => {
       remixOfId: source.id, // lineage only — this row is otherwise a fully independent copy
     },
   });
+
+  // Also clone the creator's character-wide enabled Lorebook entries so
+  // remixed Discover characters keep their full World Info out of the box.
+  const loreDelegate = (prisma as any).loreEntry;
+  if (loreDelegate && typeof loreDelegate.findMany === "function") {
+    try {
+      const sourceLore = await loreDelegate.findMany({
+        where: { characterId: source.id, userId: source.ownerId, conversationId: null, enabled: true },
+        orderBy: [{ priority: "desc" }, { createdAt: "asc" }],
+      });
+      if (Array.isArray(sourceLore) && sourceLore.length > 0) {
+        const rows = sourceLore.slice(0, MAX_LORE_ENTRIES_PER_CHARACTER).map((entry: any) => ({
+          characterId: character.id,
+          userId,
+          conversationId: null,
+          title: entry.title,
+          keywords: entry.keywords,
+          content: entry.content,
+          enabled: true,
+          alwaysActive: entry.alwaysActive === true,
+          priority: entry.priority ?? 10,
+        }));
+        if (typeof loreDelegate.createMany === "function") {
+          await loreDelegate.createMany({ data: rows });
+        } else if (typeof loreDelegate.create === "function") {
+          for (const data of rows) {
+            await loreDelegate.create({ data });
+          }
+        }
+      }
+    } catch {
+      // Non-fatal on mock test doubles or partial setups.
+    }
+  }
 
   return res.json({ character: withVoiceAlias(character) });
 }));

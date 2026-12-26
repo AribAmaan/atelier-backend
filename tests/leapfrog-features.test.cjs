@@ -5,6 +5,7 @@ const { once } = require('node:events');
 
 const { selectActiveLoreEntries, buildLorebookBlock, parseLoreKeywords } = require('../dist/lib/lorebook');
 const { planReply, replyProfile, parseReplyLengthPreference } = require('../dist/lib/providers/replyPolicy');
+const { planTurnSteers } = require('../dist/lib/providers/turnDirector');
 const { getOpenRouterKeys, isOpenRouterConfigured, resolveOpenRouterModel } = require('../dist/lib/providers/openrouter');
 const { buildSceneImagePrompt } = require('../dist/routes/avatar');
 
@@ -57,6 +58,23 @@ test('replyLength preference supports Short, Balanced (default), and Detailed (N
 
   assert.equal(replyProfile(6, 'detailed').maxWords, 165);
   assert.equal(replyProfile(6, 'short').maxWords, 50);
+
+  // Turn Director must suppress brief_beat when user explicitly chose Detailed (Novella) mode.
+  const baseSteers = planTurnSteers({
+    history: [{ role: 'user', content: 'hey' }],
+    latestUserText: 'hey',
+    adaptiveRhythm: true,
+    replyLength: 'balanced',
+  });
+  assert.ok(baseSteers.some(s => s.id === 'brief_beat'), 'balanced adaptiveRhythm should emit brief_beat on brief greeting');
+
+  const novellaSteers = planTurnSteers({
+    history: [{ role: 'user', content: 'hey' }],
+    latestUserText: 'hey',
+    adaptiveRhythm: true,
+    replyLength: 'detailed',
+  });
+  assert.ok(!novellaSteers.some(s => s.id === 'brief_beat'), 'detailed/Novella mode must suppress brief_beat steer');
 });
 
 test('OpenRouter paid RP adapter is inert without env keys, discovers rotated slots, and routes strictly by engineId', () => {
@@ -234,6 +252,106 @@ test('chat branching (fork) and Lorebook CRUD work end-to-end with scoped data p
     assert.notEqual(forkJson.conversation.recallAfterId, 'm1');
     assert.equal(pins.filter(p => p.conversationId === forkJson.conversation.id).length, 1);
     assert.equal(lore.filter(l => l.conversationId === forkJson.conversation.id).length, 1);
+  } finally {
+    server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+    delete require.cache[routePath];
+    for (const [id, old] of originals) { if (old) require.cache[id] = old; else delete require.cache[id]; }
+  }
+});
+
+test('POST /characters/:id/remix clones character-wide enabled Lorebook entries and GET /:id returns like metadata for owners', async () => {
+  let idSeq = 1;
+  const nextId = (prefix) => `${prefix}-${idSeq++}`;
+  const characters = [
+    {
+      id: 'char-pub', ownerId: 'creator-1', name: 'Lyra', tagline: 'Star mage',
+      personality: 'Warm and mysterious', backstory: 'Keeper of the astrolabe.',
+      greeting: 'The stars spoke of you.', alternateGreetings: '["Welcome back to the observatory."]',
+      avatarEmoji: '🌙', avatarUrl: null, backgroundUrl: null, accentColor: '#c9a227',
+      isExplicit: false, isPublic: true, isHidden: false, roleplayNotes: '',
+      avatarPrompt: '', scenePromptTemplate: '', examples: '[]', tags: '["fantasy"]',
+      voiceId: null, likeCount: 7, chatCount: 12, remixOfId: null, createdAt: new Date(1000),
+    },
+    {
+      id: 'char-own', ownerId: 'user-2', name: 'Owned Bot', tagline: 'Mine',
+      personality: 'Kind', backstory: 'Story', greeting: 'Hi',
+      alternateGreetings: null, avatarEmoji: '🌸', avatarUrl: null, backgroundUrl: null,
+      accentColor: '#c9a227', isExplicit: false, isPublic: true, isHidden: false,
+      roleplayNotes: '', avatarPrompt: '', scenePromptTemplate: '', examples: '[]', tags: '[]',
+      voiceId: null, likeCount: 3, chatCount: 5, remixOfId: null, createdAt: new Date(2000),
+    },
+  ];
+  const loreEntries = [
+    { id: 'l1', characterId: 'char-pub', userId: 'creator-1', conversationId: null, title: 'Astrolabe', keywords: 'astrolabe, stars', content: 'Forged from starlight.', priority: 10, enabled: true, alwaysActive: false },
+    { id: 'l2', characterId: 'char-pub', userId: 'creator-1', conversationId: null, title: 'Disabled Lore', keywords: 'secret', content: 'Should NOT clone.', priority: 5, enabled: false, alwaysActive: false },
+    { id: 'l3', characterId: 'char-pub', userId: 'creator-1', conversationId: 'conv-private', title: 'Private Story Lore', keywords: 'private', content: 'Should NOT clone.', priority: 5, enabled: true, alwaysActive: false },
+  ];
+  const likes = [{ characterId: 'char-own', userId: 'user-2' }];
+
+  const prisma = {
+    character: {
+      findUnique: async ({ where }) => characters.find(c => c.id === where.id) ?? null,
+      findFirst: async ({ where }) => characters.find(c => c.ownerId === where.ownerId && c.remixOfId === where.remixOfId) ?? null,
+      create: async ({ data }) => { const row = { id: nextId('char'), ...data }; characters.push(row); return row; },
+    },
+    loreEntry: {
+      findMany: async ({ where }) => loreEntries.filter(e =>
+        e.characterId === where.characterId &&
+        e.userId === where.userId &&
+        e.conversationId === where.conversationId &&
+        (where.enabled === undefined || e.enabled === where.enabled)
+      ),
+      create: async ({ data }) => {
+        const row = { id: nextId('lore'), ...data };
+        loreEntries.push(row);
+        return row;
+      },
+      createMany: async ({ data }) => {
+        for (const item of data) loreEntries.push({ id: nextId('lore'), ...item });
+        return { count: data.length };
+      },
+    },
+    characterLike: {
+      findUnique: async ({ where }) => likes.find(l => l.characterId === where.characterId_userId.characterId && l.userId === where.characterId_userId.userId) ?? null,
+    },
+  };
+
+  const mocks = [
+    ['../dist/lib/db', { prisma }],
+    ['../dist/lib/auth', { getCurrentUserId: async () => 'user-2' }],
+    ['../dist/lib/rateLimit', { checkRateLimit: () => ({ limited: false }) }],
+  ];
+  const originals = mocks.map(([path, exports]) => {
+    const id = require.resolve(path), old = require.cache[id];
+    require.cache[id] = { id, filename: id, loaded: true, exports };
+    return [id, old];
+  });
+  const routePath = require.resolve('../dist/routes/characters');
+  delete require.cache[routePath];
+
+  const app = express();
+  app.use(express.json());
+  app.use('/characters', require(routePath).default);
+  app.use((err, _req, res, _next) => res.status(500).json({ error: err.message }));
+  const server = app.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const base = `http://127.0.0.1:${server.address().port}`;
+  try {
+    const remixRes = await fetch(`${base}/characters/char-pub/remix`, { method: 'POST' });
+    assert.equal(remixRes.status, 200);
+    const remixJson = await remixRes.json();
+    const clonedLore = loreEntries.filter(e => e.characterId === remixJson.character.id && e.userId === 'user-2');
+    assert.equal(clonedLore.length, 1, 'should clone only enabled character-wide lore from creator');
+    assert.equal(clonedLore[0].title, 'Astrolabe');
+    assert.equal(clonedLore[0].conversationId, null);
+
+    const ownRes = await fetch(`${base}/characters/char-own`);
+    assert.equal(ownRes.status, 200);
+    const ownJson = await ownRes.json();
+    assert.equal(ownJson.character.likeCount, 3);
+    assert.equal(ownJson.character.chatCount, 5);
+    assert.equal(ownJson.character.likedByMe, true);
   } finally {
     server.closeAllConnections();
     await new Promise(resolve => server.close(resolve));

@@ -766,7 +766,7 @@ async function resolveEffectiveUserPersona(
   requestingUser: any,
   requestedPersonaId?: unknown,
   conversationPersonaId?: string | null
-): Promise<UserPersona> {
+): Promise<{ persona: UserPersona; resolvedPersonaId: string | null }> {
   const personaDelegate = (prisma as any).userPersona;
   if (personaDelegate && typeof personaDelegate.findUnique === "function") {
     const targetId = typeof requestedPersonaId === "string" && requestedPersonaId.trim()
@@ -777,10 +777,13 @@ async function resolveEffectiveUserPersona(
         const found = await personaDelegate.findUnique({ where: { id: targetId } });
         if (found && found.userId === userId) {
           return {
-            name: found.name ?? null,
-            gender: found.gender ?? null,
-            pronouns: found.pronouns ?? null,
-            details: found.details ?? null,
+            persona: {
+              name: found.name ?? null,
+              gender: found.gender ?? null,
+              pronouns: found.pronouns ?? null,
+              details: found.details ?? null,
+            },
+            resolvedPersonaId: found.id,
           };
         }
       }
@@ -788,10 +791,13 @@ async function resolveEffectiveUserPersona(
         const def = await personaDelegate.findFirst({ where: { userId, isDefault: true } });
         if (def) {
           return {
-            name: def.name ?? null,
-            gender: def.gender ?? null,
-            pronouns: def.pronouns ?? null,
-            details: def.details ?? null,
+            persona: {
+              name: def.name ?? null,
+              gender: def.gender ?? null,
+              pronouns: def.pronouns ?? null,
+              details: def.details ?? null,
+            },
+            resolvedPersonaId: null,
           };
         }
       }
@@ -799,7 +805,7 @@ async function resolveEffectiveUserPersona(
       // Fall back cleanly to account-level persona fields.
     }
   }
-  return buildUserPersona(requestingUser);
+  return { persona: buildUserPersona(requestingUser), resolvedPersonaId: null };
 }
 
 function loreEntryDelegate(): any | null {
@@ -1090,7 +1096,30 @@ router.post("/:characterId", asyncHandler(async (req, res) => {
 
   let memoryScope = memoryScopeFor(character, conversation);
   const messageScope = messageScopeWhere(characterId, userId, conversation);
-  const userPersona = await resolveEffectiveUserPersona(userId, requestingUser, body.personaId, conversation?.personaId ?? null);
+  const { persona: userPersona, resolvedPersonaId } = await resolveEffectiveUserPersona(
+    userId,
+    requestingUser,
+    body.personaId,
+    conversation?.personaId ?? null
+  );
+  // If the user selected a persona before Message 1 (when no conversation row
+  // existed yet), persist that binding onto the newly created conversation so
+  // subsequent refreshes keep the chosen persona active.
+  if (
+    conversation &&
+    typeof body.personaId === "string" &&
+    body.personaId.trim() &&
+    resolvedPersonaId &&
+    conversation.personaId !== resolvedPersonaId
+  ) {
+    const convDelegate = conversationDelegate();
+    if (convDelegate && typeof convDelegate.update === "function") {
+      try {
+        await convDelegate.update({ where: { id: conversation.id }, data: { personaId: resolvedPersonaId } });
+        conversation.personaId = resolvedPersonaId;
+      } catch { /* non-fatal */ }
+    }
+  }
   const pinnedMemories = await fetchPinsForPrompt(characterId, userId, conversation?.id ?? null);
   const allLoreEntries = await listLoreEntries(characterId, userId, conversation?.id ?? null);
   const replyLength = parseReplyLengthPreference(body.replyLength);
@@ -1485,7 +1514,7 @@ router.post("/:characterId", asyncHandler(async (req, res) => {
           ...pinnedMemories,
           ...activeLoreEntries.map(e => `${e.title} ${e.content}`),
         ].filter(Boolean).join(" "),
-        adaptiveRhythm: arms.adaptiveRhythm, actionCap: arms.actionCap })
+        adaptiveRhythm: arms.adaptiveRhythm, actionCap: arms.actionCap, replyLength })
     : [];
   const inputTurnGuard = buildAwarenessTurnGuard(relevant) +
     (lastIsUserTurn ? buildRoleplayTurnGuard(directorInput, sceneDirective) : buildRoleplayTurnGuard("", sceneDirective)) +
