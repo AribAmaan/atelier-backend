@@ -54,31 +54,76 @@ export function scriptTokenMultiplier(text: string): number {
  * or ordinary turns keep the tier's full range, and the hard ceiling never
  * changes.
  */
-export function replyProfile(intelligence: number) {
+export type ReplyLengthPreference = "short" | "balanced" | "detailed";
+
+export function parseReplyLengthPreference(raw: unknown): ReplyLengthPreference {
+  if (raw === "short" || raw === "detailed" || raw === "balanced") return raw;
+  return "balanced";
+}
+
+export function replyProfile(intelligence: number, lengthPref: ReplyLengthPreference = "balanced") {
   // Manual (no engine selected) mode runs at intelligence 5.
-  if (intelligence <= 5) return {
-    name: "Balanced",
-    purpose: "natural conversation",
-    ordinaryWords: 50,
-    minWords: 40,
-    maxWords: 60,
-    tokens: 144,
-    detailedTokens: 144,
-  };
+  if (intelligence <= 5) {
+    if (lengthPref === "short") {
+      return { name: "Balanced", purpose: "natural conversation", ordinaryWords: 35, minWords: 25, maxWords: 45, tokens: 120, detailedTokens: 120 };
+    }
+    if (lengthPref === "detailed") {
+      return { name: "Balanced", purpose: "natural conversation", ordinaryWords: 115, minWords: 95, maxWords: 140, tokens: 288, detailedTokens: 288 };
+    }
+    return {
+      name: "Balanced",
+      purpose: "natural conversation",
+      ordinaryWords: 50,
+      minWords: 40,
+      maxWords: 60,
+      tokens: 144,
+      detailedTokens: 144,
+    };
+  }
   // Strawberry (free engine).
-  if (intelligence <= 7) return {
-    name: "Strawberry",
-    purpose: "attentive conversation with a relevant reaction",
-    ordinaryWords: 60,
-    minWords: 50,
-    maxWords: 70,
-    // 104 tokens was too close to the 70-word ceiling for punctuation-heavy
-    // roleplay text and could end with finish_reason=length mid-sentence.
-    tokens: 144,
-    detailedTokens: 144,
-  };
-  // Choco Hazelnut (premium engine). Keeps Hazelnut's envelope, the larger of
-  // the two engines it combines, so Chocolate's depth is not narrowed.
+  if (intelligence <= 7) {
+    if (lengthPref === "short") {
+      return { name: "Strawberry", purpose: "attentive conversation with a relevant reaction", ordinaryWords: 40, minWords: 30, maxWords: 50, tokens: 120, detailedTokens: 120 };
+    }
+    if (lengthPref === "detailed") {
+      return { name: "Strawberry", purpose: "attentive conversation with a relevant reaction", ordinaryWords: 135, minWords: 110, maxWords: 165, tokens: 336, detailedTokens: 336 };
+    }
+    return {
+      name: "Strawberry",
+      purpose: "attentive conversation with a relevant reaction",
+      ordinaryWords: 60,
+      minWords: 50,
+      maxWords: 70,
+      // 104 tokens was too close to the 70-word ceiling for punctuation-heavy
+      // roleplay text and could end with finish_reason=length mid-sentence.
+      tokens: 144,
+      detailedTokens: 144,
+    };
+  }
+  // Choco Hazelnut (premium engine). Keeps Hazelnut's envelope by default,
+  // and lets players explicitly pick Short (snappy) or Detailed (Novella).
+  if (lengthPref === "short") {
+    return {
+      name: "Choco Hazelnut",
+      purpose: "grounded presence, emotional follow-through, precise voice, subtext, continuity and initiative",
+      ordinaryWords: 70,
+      minWords: 55,
+      maxWords: 85,
+      tokens: 192,
+      detailedTokens: 192,
+    };
+  }
+  if (lengthPref === "detailed") {
+    return {
+      name: "Choco Hazelnut",
+      purpose: "grounded presence, emotional follow-through, precise voice, subtext, continuity and initiative",
+      ordinaryWords: 235,
+      minWords: 190,
+      maxWords: 280,
+      tokens: 512,
+      detailedTokens: 512,
+    };
+  }
   return {
     name: "Choco Hazelnut",
     purpose: "grounded presence, emotional follow-through, precise voice, subtext, continuity and initiative",
@@ -232,9 +277,14 @@ export function adaptiveRhythmEnabled(): boolean {
   return flagEnabled("adaptiveRhythm");
 }
 
-export function buildReplyGuidance(intelligence: number, beat: UserBeat = "normal", adaptive: boolean = adaptiveRhythmEnabled()): string {
-  const p = replyProfile(intelligence);
-  const rapid = beat === "rapid" && adaptive;
+export function buildReplyGuidance(
+  intelligence: number,
+  beat: UserBeat = "normal",
+  adaptive: boolean = adaptiveRhythmEnabled(),
+  lengthPref: ReplyLengthPreference = "balanced"
+): string {
+  const p = replyProfile(intelligence, lengthPref);
+  const rapid = beat === "rapid" && adaptive && lengthPref !== "detailed";
   const rapidSize = rapidSizing(intelligence);
   const aim = rapid ? rapidSize.targetWords : p.ordinaryWords;
   const floor = rapid ? rapidSize.minWords : p.minWords;
@@ -281,32 +331,34 @@ export function planReply(
   intelligence: number,
   latestUserText: string,
   sceneDirective = "",
-  opts: { adaptiveRhythm?: boolean; recentText?: string; characterName?: string } = {}
+  opts: { adaptiveRhythm?: boolean; recentText?: string; characterName?: string; replyLength?: ReplyLengthPreference } = {}
 ) {
-  const p = replyProfile(intelligence);
+  const lengthPref = parseReplyLengthPreference(opts.replyLength);
+  const p = replyProfile(intelligence, lengthPref);
   const rawBeat: UserBeat = sceneDirective.trim() ? "normal" : classifyUserBeat(latestUserText);
   // A direct physical action ("*i squeeze her ass*", "hey babe *slap her ass*")
-  // is a real scene beat, never a bare greeting to shrink to 18 words.
-  const beat: UserBeat = rawBeat === "rapid" && detectStimulus(latestUserText, opts.characterName) ? "normal" : rawBeat;
+  // or explicit "detailed" (Novella) mode is a real scene beat, never shrunk to 18 words.
+  const beat: UserBeat = rawBeat === "rapid" && (lengthPref === "detailed" || detectStimulus(latestUserText, opts.characterName)) ? "normal" : rawBeat;
   const adaptive = opts.adaptiveRhythm ?? adaptiveRhythmEnabled();
-  const rapid = beat === "rapid" && adaptive;
+  const rapid = beat === "rapid" && adaptive && lengthPref !== "detailed";
   const rapidSize = rapidSizing(intelligence);
   const minWords = rapid ? rapidSize.minWords : p.minWords;
   const targetWords = rapid ? rapidSize.targetWords : p.ordinaryWords;
   const scriptSample = [latestUserText, sceneDirective, opts.recentText ?? ""].filter(Boolean).join("\n");
   const tokenScale = scriptTokenMultiplier(scriptSample);
-  const baseContinuation = p.name === "Strawberry" ? 128 : 160;
+  const baseContinuation = lengthPref === "detailed" ? 256 : (p.name === "Strawberry" ? 128 : 160);
   return {
     mode: "tier" as const,
     beat,
-    maxTokens: Math.min(1024, Math.round(p.tokens * tokenScale)),
+    replyLength: lengthPref,
+    maxTokens: Math.min(1400, Math.round(p.tokens * tokenScale)),
     continuationMaxTokens: Math.min(1024, Math.round(baseContinuation * tokenScale)),
     // Sentence-aware streaming uses the same boundaries as the final cap.
     preserveStreamedLength: false,
     targetWords,
     minWords,
     maxWords: p.maxWords,
-    instruction: buildReplyGuidance(intelligence, beat, adaptive),
+    instruction: buildReplyGuidance(intelligence, beat, adaptive, lengthPref),
     lengthReminder: buildLengthReminder(minWords, targetWords, p.maxWords, { brief: rapid, adaptive }),
   };
 }

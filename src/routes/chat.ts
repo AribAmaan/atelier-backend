@@ -26,13 +26,24 @@ import { ReplyStreamCleaner } from "../lib/providers/streamCleanup";
 import { isRepeatRequest } from "../lib/providers/replyRepeat";
 import { estimateTokens, hazelnutContextEnabled, buildRecallQuery, recallTerms, selectHazelnutContext, hazelnutMinHistoryTokens } from "../lib/hazelnutContext";
 import { withTokenAccounting } from "../lib/providers/tokenStats";
-import { planReply } from "../lib/providers/replyPolicy";
+import { planReply, parseReplyLengthPreference } from "../lib/providers/replyPolicy";
 import { buildDirectorTailNote, buildRoleplayTurnGuard, detectSpeakerHandoff, formatRoleplayInput, insertDirectorNote, sanitizeSceneDirective } from "../lib/roleplayInput";
 import type { GenParams, UserPersona } from "../lib/providers";
 import { resolveEngineForTier, normalizeMembershipTier, PREMIUM_ENGINE_ID } from "../lib/providers/engines";
 import { computeRelationshipLevel } from "../lib/relationship";
 import { isMatureSceneActive } from "../lib/providers/matureScene";
 import { synthesizeCharacterSpeech, SpeechInputError, SpeechUnavailableError, SpeechSynthesisError } from "../lib/providers/tts";
+import {
+  selectActiveLoreEntries,
+  MAX_LORE_ENTRIES_PER_CHARACTER,
+  MAX_LORE_TITLE_LENGTH,
+  MAX_LORE_KEYWORDS_LENGTH,
+  MAX_LORE_CONTENT_LENGTH,
+  type LoreEntryRecord,
+} from "../lib/lorebook";
+import { buildSceneImagePrompt, processImageGen } from "./avatar";
+import { finalizeGeneratedImage } from "../lib/finalizeImage";
+import { uploadSceneBuffer } from "../lib/b2";
 import { userFacingError } from "../lib/userFacingErrors";
 
 const router = Router();
@@ -126,6 +137,7 @@ type ConversationRow = {
   recallAfterCreatedAt: Date | null;
   recallAfterId: string;
   explicitEverUsed: boolean;
+  personaId?: string | null;
   createdAt?: Date;
   updatedAt?: Date;
 };
@@ -748,6 +760,89 @@ function buildUserPersona(user: any): UserPersona {
   };
 }
 
+async function resolveEffectiveUserPersona(
+  userId: string,
+  requestingUser: any,
+  requestedPersonaId?: unknown,
+  conversationPersonaId?: string | null
+): Promise<UserPersona> {
+  const personaDelegate = (prisma as any).userPersona;
+  if (personaDelegate && typeof personaDelegate.findUnique === "function") {
+    const targetId = typeof requestedPersonaId === "string" && requestedPersonaId.trim()
+      ? requestedPersonaId.trim()
+      : conversationPersonaId ?? null;
+    try {
+      if (targetId) {
+        const found = await personaDelegate.findUnique({ where: { id: targetId } });
+        if (found && found.userId === userId) {
+          return {
+            name: found.name ?? null,
+            gender: found.gender ?? null,
+            pronouns: found.pronouns ?? null,
+            details: found.details ?? null,
+          };
+        }
+      }
+      if (typeof personaDelegate.findFirst === "function") {
+        const def = await personaDelegate.findFirst({ where: { userId, isDefault: true } });
+        if (def) {
+          return {
+            name: def.name ?? null,
+            gender: def.gender ?? null,
+            pronouns: def.pronouns ?? null,
+            details: def.details ?? null,
+          };
+        }
+      }
+    } catch {
+      // Fall back cleanly to account-level persona fields.
+    }
+  }
+  return buildUserPersona(requestingUser);
+}
+
+function loreEntryDelegate(): any | null {
+  const delegate = (prisma as any).loreEntry;
+  if (!delegate || typeof delegate !== "object") return null;
+  if (typeof delegate.findMany !== "function") return null;
+  return delegate;
+}
+
+function normalizeLoreRow(row: any): LoreEntryRecord {
+  return {
+    id: String(row?.id ?? ""),
+    title: typeof row?.title === "string" ? row.title : "Lore",
+    keywords: typeof row?.keywords === "string" ? row.keywords : "",
+    content: typeof row?.content === "string" ? row.content : "",
+    enabled: row?.enabled !== false,
+    alwaysActive: row?.alwaysActive === true,
+    priority: typeof row?.priority === "number" && Number.isFinite(row.priority) ? row.priority : 10,
+    conversationId: row?.conversationId ?? null,
+  };
+}
+
+async function listLoreEntries(
+  characterId: string,
+  userId: string,
+  conversationId?: string | null
+): Promise<LoreEntryRecord[]> {
+  const delegate = loreEntryDelegate();
+  if (!delegate) return [];
+  try {
+    const where: Record<string, unknown> = conversationId
+      ? { characterId, userId, OR: [{ conversationId: null }, { conversationId }] }
+      : { characterId, userId, conversationId: null };
+    const rows = await delegate.findMany({
+      where,
+      orderBy: [{ priority: "desc" }, { createdAt: "asc" }],
+    });
+    return (Array.isArray(rows) ? rows : []).map(normalizeLoreRow);
+  } catch (err) {
+    console.warn("[chat] lorebook lookup unavailable:", err);
+    return [];
+  }
+}
+
 function personaCacheKey(persona: UserPersona): string {
   return [persona.name ?? "", persona.gender ?? "", persona.pronouns ?? "", persona.details ?? ""].join("\u0001");
 }
@@ -994,8 +1089,10 @@ router.post("/:characterId", asyncHandler(async (req, res) => {
 
   let memoryScope = memoryScopeFor(character, conversation);
   const messageScope = messageScopeWhere(characterId, userId, conversation);
-  const userPersona = buildUserPersona(requestingUser);
+  const userPersona = await resolveEffectiveUserPersona(userId, requestingUser, body.personaId, conversation?.personaId ?? null);
   const pinnedMemories = await fetchPinsForPrompt(characterId, userId, conversation?.id ?? null);
+  const allLoreEntries = await listLoreEntries(characterId, userId, conversation?.id ?? null);
+  const replyLength = parseReplyLengthPreference(body.replyLength);
   const isRegenerate = body.regenerate === true;
   const requestId = typeof body.requestId === "string" && /^[a-zA-Z0-9-]{16,80}$/.test(body.requestId) ? body.requestId : null;
   const turnId = requestId && !isRegenerate && !body.editMessageId && typeof body.message === "string" && body.message.trim()
@@ -1289,13 +1386,15 @@ router.post("/:characterId", asyncHandler(async (req, res) => {
       : minutesSinceLastMessage < 60 * 24
       ? `h${Math.round(minutesSinceLastMessage / 60)}`
       : `d${Math.round(minutesSinceLastMessage / (60 * 24))}`;
+  const activeLoreEntries = selectActiveLoreEntries(allLoreEntries, relevant, sceneDirective);
+  const loreCacheKey = activeLoreEntries.map(e => `${e.id}:${e.title}:${e.content}`).join("\u0001");
   const promptCharacter = { ...character, memorySummary: memoryScope.memorySummary };
   const promptCacheKey = createHash("sha256").update(JSON.stringify([
-    compactHazelnut ? "compact-v14-persona-pins" : "standard-v13-persona-pins", characterId, character.name,
+    compactHazelnut ? "compact-v15-persona-pins-lore" : "standard-v14-persona-pins-lore", characterId, character.name,
     character.personality, character.backstory, character.roleplayNotes, character.tagline, character.greeting,
     memoryScope.memorySummary ?? "", character.examples ?? "", engine?.id ?? "none", explicitMode,
     spiceLevel, roleplayStyle, voiceNotes, matureSceneActive, timeGapBucket,
-    personaCacheKey(userPersona), pinnedMemories.join("\u0001"),
+    personaCacheKey(userPersona), pinnedMemories.join("\u0001"), loreCacheKey,
   ])).digest("hex");
   let system = getCachedPrompt(promptCacheKey);
   if (!system) {
@@ -1310,6 +1409,7 @@ router.post("/:characterId", asyncHandler(async (req, res) => {
       deferReplyGuidance: true,
       userPersona,
       pinnedMemories,
+      loreEntries: activeLoreEntries,
     });
     setCachedPrompt(promptCacheKey, system);
   }
@@ -1347,6 +1447,7 @@ router.post("/:characterId", asyncHandler(async (req, res) => {
     adaptiveRhythm: arms.adaptiveRhythm,
     recentText: recentScriptSample,
     characterName: character.name,
+    replyLength,
   });
   genParams.maxTokens = replyPlan.maxTokens;
   genParams.continuationMaxTokens = replyPlan.continuationMaxTokens;
@@ -1362,6 +1463,7 @@ router.post("/:characterId", asyncHandler(async (req, res) => {
           character.tagline, character.personality, character.backstory, character.greeting, character.roleplayNotes,
           memoryScope.memorySummary, userPersona.name, userPersona.gender, userPersona.pronouns, userPersona.details,
           ...pinnedMemories,
+          ...activeLoreEntries.map(e => `${e.title} ${e.content}`),
         ].filter(Boolean).join(" "),
         adaptiveRhythm: arms.adaptiveRhythm, actionCap: arms.actionCap })
     : [];
@@ -1566,6 +1668,12 @@ router.post("/:characterId", asyncHandler(async (req, res) => {
         });
       }
       await touchConversation(conversation?.id);
+      if (!isRegenerate && !isEdit && userMessage && typeof (prisma as any).$executeRaw === "function") {
+        prisma.character.update({ where: { id: characterId }, data: { chatCount: { increment: 1 } } }).catch(() => {});
+        if (character.remixOfId) {
+          prisma.character.update({ where: { id: character.remixOfId }, data: { chatCount: { increment: 1 } } }).catch(() => {});
+        }
+      }
 
       if (!regenTargetId && !stopController.signal.aborted) {
         logReplyTelemetry({
@@ -1707,6 +1815,23 @@ const updateConversationHandler = asyncHandler(async (req, res) => {
     }
     data.memorySummary = body.memorySummary.trim().slice(0, 8000);
   }
+  if (body.personaId !== undefined) {
+    if (body.personaId === null || body.personaId === "") {
+      data.personaId = null;
+    } else if (typeof body.personaId === "string") {
+      const personaDelegate = (prisma as any).userPersona;
+      if (!personaDelegate || typeof personaDelegate.findUnique !== "function") {
+        return res.status(503).json({ error: "Personas aren't available right now." });
+      }
+      const found = await personaDelegate.findUnique({ where: { id: body.personaId } });
+      if (!found || found.userId !== userId) {
+        return res.status(404).json({ error: "Persona not found." });
+      }
+      data.personaId = found.id;
+    } else {
+      return res.status(400).json({ error: "personaId must be a string or null." });
+    }
+  }
   if (Object.keys(data).length === 0) {
     return res.status(400).json({ error: "Nothing to update." });
   }
@@ -1727,6 +1852,128 @@ const updateConversationHandler = asyncHandler(async (req, res) => {
 });
 router.patch("/:characterId/conversations/:conversationId", updateConversationHandler);
 router.put("/:characterId/conversations/:conversationId", updateConversationHandler);
+
+// POST /api/chat/:characterId/conversations/:conversationId/fork — branch a
+// story from any message into an independent timeline without losing history.
+router.post("/:characterId/conversations/:conversationId/fork", asyncHandler(async (req, res) => {
+  const userId = await getCurrentUserId(req);
+  if (!userId) return res.status(401).json({ error: "Not signed in." });
+  const { characterId, conversationId } = req.params;
+  const character = await prisma.character.findUnique({ where: { id: characterId } });
+  if (!character || character.ownerId !== userId) {
+    return res.status(404).json({ error: "Character not found." });
+  }
+  const source = await getConversationForUser(characterId, userId, conversationId);
+  if (!source) return res.status(404).json({ error: "Conversation not found." });
+  const delegate = conversationDelegate();
+  if (!delegate || typeof delegate.create !== "function") {
+    return res.status(503).json({ error: "Stories aren't available right now." });
+  }
+
+  const messageId = typeof req.body?.messageId === "string" ? req.body.messageId.trim() : "";
+  if (!messageId) {
+    return res.status(400).json({ error: "messageId is required to branch a story." });
+  }
+
+  const allMessages = await prisma.message.findMany({
+    where: { characterId, userId, conversationId: source.id },
+    orderBy: [{ createdAt: "asc" }, { id: "asc" }],
+  });
+  const cutoffIndex = allMessages.findIndex(m => m.id === messageId);
+  if (cutoffIndex < 0) {
+    return res.status(404).json({ error: "Message not found in this story." });
+  }
+  const prefixMessages = allMessages.slice(0, cutoffIndex + 1);
+  const requestedTitle = typeof req.body?.title === "string" ? req.body.title.trim().slice(0, 120) : "";
+  const branchTitle = requestedTitle || `Branch: ${(source.title || "Story").slice(0, 108)}`;
+
+  const now = nextConversationStamp();
+  const baseStamp = now.getTime();
+  // Preserve summary only if every summarized turn is still inside the forked prefix.
+  const keepSummary = source.summarizedThrough > 0 && source.summarizedThrough <= prefixMessages.length;
+
+  const forked = await prisma.$transaction(async tx => {
+    const conv = (tx as any).conversation;
+    const created = await conv.create({
+      data: {
+        characterId,
+        userId,
+        title: branchTitle,
+        memorySummary: keepSummary ? source.memorySummary : "",
+        summarizedThrough: keepSummary ? source.summarizedThrough : 0,
+        recallAfterCreatedAt: source.recallAfterCreatedAt ?? null,
+        recallAfterId: source.recallAfterId ?? "",
+        explicitEverUsed: Boolean(source.explicitEverUsed),
+        ...(source.personaId ? { personaId: source.personaId } : {}),
+        createdAt: now,
+        updatedAt: now,
+      },
+    });
+    const clonedMessages: any[] = [];
+    for (let i = 0; i < prefixMessages.length; i++) {
+      const m = prefixMessages[i];
+      const msg = await tx.message.create({
+        data: {
+          characterId,
+          userId,
+          conversationId: created.id,
+          role: m.role,
+          content: m.content,
+          variantsJson: m.variantsJson ?? null,
+          activeVariant: m.activeVariant ?? 0,
+          createdAt: new Date(baseStamp - (prefixMessages.length - i) * 1000),
+        },
+      });
+      clonedMessages.push(msg);
+    }
+    const pins = (tx as any).pinnedMemory;
+    if (pins && typeof pins.findMany === "function" && typeof pins.create === "function") {
+      const scopedPins = await pins.findMany({ where: { characterId, userId, conversationId: source.id } });
+      if (Array.isArray(scopedPins)) {
+        for (const pin of scopedPins) {
+          await pins.create({
+            data: {
+              characterId,
+              userId,
+              conversationId: created.id,
+              content: pin.content,
+              category: pin.category ?? "fact",
+            },
+          });
+        }
+      }
+    }
+    const lore = (tx as any).loreEntry;
+    if (lore && typeof lore.findMany === "function" && typeof lore.create === "function") {
+      const scopedLore = await lore.findMany({ where: { characterId, userId, conversationId: source.id } });
+      if (Array.isArray(scopedLore)) {
+        for (const entry of scopedLore) {
+          await lore.create({
+            data: {
+              characterId,
+              userId,
+              conversationId: created.id,
+              title: entry.title,
+              keywords: entry.keywords,
+              content: entry.content,
+              enabled: entry.enabled !== false,
+              alwaysActive: entry.alwaysActive === true,
+              priority: entry.priority ?? 10,
+            },
+          });
+        }
+      }
+    }
+    return { conversation: created, messages: clonedMessages };
+  });
+
+  const conversations = await listConversations(characterId, userId);
+  return res.status(201).json({
+    conversation: forked.conversation,
+    conversations,
+    messages: forked.messages.map(serializeMessage),
+  });
+}));
 
 router.delete("/:characterId/conversations/:conversationId", asyncHandler(async (req, res) => {
   const userId = await getCurrentUserId(req);
@@ -2333,6 +2580,194 @@ router.delete("/:characterId/memory/pins/:pinId", asyncHandler(async (req, res) 
   }
   await delegate.delete({ where: { id: existing.id } });
   return res.json({ ok: true });
+}));
+
+// ---------------------------------------------------------------------------
+// Keyword-Triggered Lorebook / World Info CRUD (character-wide or story-scoped)
+// ---------------------------------------------------------------------------
+router.get("/:characterId/lore", asyncHandler(async (req, res) => {
+  const userId = await getCurrentUserId(req);
+  if (!userId) return res.status(401).json({ error: "Not signed in." });
+  const { characterId } = req.params;
+  const character = await prisma.character.findUnique({ where: { id: characterId } });
+  if (!character || character.ownerId !== userId) {
+    return res.status(404).json({ error: "Character not found." });
+  }
+  const conversationId = typeof req.query.conversationId === "string" && req.query.conversationId.trim()
+    ? req.query.conversationId.trim()
+    : null;
+  const entries = await listLoreEntries(characterId, userId, conversationId);
+  return res.json({ entries });
+}));
+
+router.post("/:characterId/lore", asyncHandler(async (req, res) => {
+  const userId = await getCurrentUserId(req);
+  if (!userId) return res.status(401).json({ error: "Not signed in." });
+  const { characterId } = req.params;
+  const character = await prisma.character.findUnique({ where: { id: characterId } });
+  if (!character || character.ownerId !== userId) {
+    return res.status(404).json({ error: "Character not found." });
+  }
+  const delegate = loreEntryDelegate();
+  if (!delegate || typeof delegate.create !== "function") {
+    return res.status(503).json({ error: "Lorebook isn't available right now." });
+  }
+  const body = req.body ?? {};
+  const title = typeof body.title === "string" ? body.title.trim().slice(0, MAX_LORE_TITLE_LENGTH) : "";
+  const content = typeof body.content === "string" ? body.content.trim().slice(0, MAX_LORE_CONTENT_LENGTH) : "";
+  if (!title || !content) {
+    return res.status(400).json({ error: "Title and lore content are required." });
+  }
+  const keywords = (Array.isArray(body.keywords)
+    ? body.keywords.filter((k: unknown): k is string => typeof k === "string").join(", ")
+    : typeof body.keywords === "string" ? body.keywords : ""
+  ).trim().slice(0, MAX_LORE_KEYWORDS_LENGTH);
+  const alwaysActive = body.alwaysActive === true;
+  const enabled = body.enabled !== false;
+  const priority = typeof body.priority === "number" && Number.isFinite(body.priority)
+    ? Math.max(0, Math.min(100, Math.round(body.priority)))
+    : 10;
+
+  let conversationId: string | null = null;
+  if (typeof body.conversationId === "string" && body.conversationId.trim()) {
+    const conv = await getConversationForUser(characterId, userId, body.conversationId.trim());
+    if (!conv) return res.status(404).json({ error: "Conversation not found." });
+    conversationId = conv.id;
+  }
+
+  if (typeof delegate.count === "function") {
+    const count = await delegate.count({ where: { characterId, userId } });
+    if (count >= MAX_LORE_ENTRIES_PER_CHARACTER) {
+      return res.status(400).json({ error: `A character can hold up to ${MAX_LORE_ENTRIES_PER_CHARACTER} lore entries.` });
+    }
+  }
+
+  const created = await delegate.create({
+    data: { characterId, userId, conversationId, title, keywords, content, enabled, alwaysActive, priority },
+  });
+  return res.status(201).json({ entry: normalizeLoreRow(created) });
+}));
+
+const updateLoreHandler = asyncHandler(async (req, res) => {
+  const userId = await getCurrentUserId(req);
+  if (!userId) return res.status(401).json({ error: "Not signed in." });
+  const { characterId, entryId } = req.params;
+  const character = await prisma.character.findUnique({ where: { id: characterId } });
+  if (!character || character.ownerId !== userId) {
+    return res.status(404).json({ error: "Character not found." });
+  }
+  const delegate = loreEntryDelegate();
+  if (!delegate || typeof delegate.findUnique !== "function") {
+    return res.status(503).json({ error: "Lorebook isn't available right now." });
+  }
+  const existing = await delegate.findUnique({ where: { id: entryId } });
+  if (!existing || existing.characterId !== characterId || existing.userId !== userId) {
+    return res.status(404).json({ error: "Lore entry not found." });
+  }
+  const body = req.body ?? {};
+  const data: Record<string, unknown> = { updatedAt: new Date() };
+  if (body.title !== undefined) {
+    const title = typeof body.title === "string" ? body.title.trim().slice(0, MAX_LORE_TITLE_LENGTH) : "";
+    if (!title) return res.status(400).json({ error: "Title can't be empty." });
+    data.title = title;
+  }
+  if (body.content !== undefined) {
+    const content = typeof body.content === "string" ? body.content.trim().slice(0, MAX_LORE_CONTENT_LENGTH) : "";
+    if (!content) return res.status(400).json({ error: "Content can't be empty." });
+    data.content = content;
+  }
+  if (body.keywords !== undefined) {
+    data.keywords = (Array.isArray(body.keywords)
+      ? body.keywords.filter((k: unknown): k is string => typeof k === "string").join(", ")
+      : typeof body.keywords === "string" ? body.keywords : ""
+    ).trim().slice(0, MAX_LORE_KEYWORDS_LENGTH);
+  }
+  if (body.enabled !== undefined) data.enabled = body.enabled !== false;
+  if (body.alwaysActive !== undefined) data.alwaysActive = body.alwaysActive === true;
+  if (body.priority !== undefined && typeof body.priority === "number" && Number.isFinite(body.priority)) {
+    data.priority = Math.max(0, Math.min(100, Math.round(body.priority)));
+  }
+  const updated = await delegate.update({ where: { id: existing.id }, data });
+  return res.json({ entry: normalizeLoreRow(updated) });
+});
+router.patch("/:characterId/lore/:entryId", updateLoreHandler);
+router.put("/:characterId/lore/:entryId", updateLoreHandler);
+
+router.delete("/:characterId/lore/:entryId", asyncHandler(async (req, res) => {
+  const userId = await getCurrentUserId(req);
+  if (!userId) return res.status(401).json({ error: "Not signed in." });
+  const { characterId, entryId } = req.params;
+  const character = await prisma.character.findUnique({ where: { id: characterId } });
+  if (!character || character.ownerId !== userId) {
+    return res.status(404).json({ error: "Character not found." });
+  }
+  const delegate = loreEntryDelegate();
+  if (!delegate || typeof delegate.findUnique !== "function") {
+    return res.status(503).json({ error: "Lorebook isn't available right now." });
+  }
+  const existing = await delegate.findUnique({ where: { id: entryId } });
+  if (!existing || existing.characterId !== characterId || existing.userId !== userId) {
+    return res.status(404).json({ error: "Lore entry not found." });
+  }
+  await delegate.delete({ where: { id: existing.id } });
+  return res.json({ ok: true, deletedId: existing.id });
+}));
+
+// ---------------------------------------------------------------------------
+// In-Chat "Visualize Scene / Character Selfie" — identity-locked scene art
+// anchored by character.avatarPrompt + scenePromptTemplate + current moment.
+// ---------------------------------------------------------------------------
+router.post("/:characterId/scene-image", asyncHandler(async (req, res) => {
+  const userId = await getCurrentUserId(req);
+  if (!userId) return res.status(401).json({ error: "Not signed in." });
+
+  const limit = checkRateLimit(`scene-image:${userId}`, 6, 60);
+  if (limit.limited) {
+    res.set("Retry-After", String(limit.retryAfterSeconds));
+    return res.status(429).json({ error: "You're generating scenes quickly — wait a few seconds before creating another." });
+  }
+
+  const { characterId } = req.params;
+  const [character, requestingUser] = await Promise.all([
+    prisma.character.findUnique({ where: { id: characterId } }),
+    prisma.user.findUnique({ where: { id: userId }, select: { explicitMode: true } }),
+  ]);
+  if (!character || character.ownerId !== userId) {
+    return res.status(404).json({ error: "Character not found." });
+  }
+
+  const body = req.body ?? {};
+  const mode = body.mode === "selfie" ? "selfie" : "scene";
+  const customPrompt = typeof body.customPrompt === "string" ? body.customPrompt.trim().slice(0, 800) : "";
+  const messageId = typeof body.messageId === "string" ? body.messageId.trim() : "";
+
+  let sceneContext = "";
+  if (messageId) {
+    const targetMsg = await prisma.message.findFirst({
+      where: { id: messageId, characterId, userId },
+    });
+    if (targetMsg?.content) sceneContext = targetMsg.content;
+  }
+  if (!sceneContext) {
+    const latest = await prisma.message.findMany({
+      where: { characterId, userId, ...(typeof body.conversationId === "string" && body.conversationId.trim() ? { conversationId: body.conversationId.trim() } : {}) },
+      orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+      take: 2,
+    });
+    sceneContext = latest.reverse().map(m => m.content).join(" ");
+  }
+
+  const prompt = buildSceneImagePrompt(character, sceneContext, { mode, customPrompt });
+  const isExplicit = Boolean(character.isExplicit || requestingUser?.explicitMode === true);
+  try {
+    const { bytes, provider } = await processImageGen({ prompt, isExplicit, kind: "scene" });
+    const finalized = await finalizeGeneratedImage(bytes, { width: 1024, height: 1024 });
+    const imageUrl = await uploadSceneBuffer(finalized, `scene-${character.id}-${Date.now()}`);
+    return res.json({ imageUrl, provider, mode, prompt });
+  } catch (err) {
+    console.error("[chat] scene-image failed:", err);
+    return res.status(502).json({ error: "Couldn't visualize that scene right now. Please try again in a moment." });
+  }
 }));
 
 router.delete("/:characterId/messages/:messageId", asyncHandler(async (req, res) => {

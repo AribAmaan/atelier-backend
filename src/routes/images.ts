@@ -8,7 +8,7 @@ const router = Router();
 router.get("/:key(*)", asyncHandler(async (req, res) => {
   // Express already URL-decodes route params. Never decode the key twice.
   const key = req.params.key;
-  if (!/^(?:atelier|rolichat)\/avatars\/[a-zA-Z0-9_.-]+\.(?:png|jpe?g|webp|gif)$/i.test(key)) {
+  if (!/^(?:atelier|rolichat)\/(?:avatars|scenes)\/[a-zA-Z0-9_.-]+\.(?:png|jpe?g|webp|gif)$/i.test(key)) {
     return res.status(404).json({ error: "Image not found." });
   }
   const controller = new AbortController();

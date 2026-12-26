@@ -51,6 +51,9 @@ model User {
   messages            Message[]
   conversations       Conversation[]
   pinnedMemories      PinnedMemory[]
+  personas            UserPersona[]
+  loreEntries         LoreEntry[]
+  characterLikes      CharacterLike[]
   reports             Report[]    @relation("ReportsFiled")
   passwordResets      PasswordResetToken[]
   emailVerifications  EmailVerificationToken[]
@@ -112,6 +115,7 @@ model Character {
   personality        String    @db.Text // short trait list, shown to the user
   backstory          String    @db.Text // longer context, injected into the model prompt
   greeting           String    @db.Text // first message the character opens with
+  alternateGreetings String?   @db.Text // optional JSON array of alternate opening scenarios (V2/V3 card compatible)
   avatarPrompt       String    @default("") @db.VarChar(4000) // exact creator-specified visual/appearance description, used verbatim as the primary image-gen prompt for avatar + background + as the identity anchor for in-chat scene images
   scenePromptTemplate String   @default("") @db.VarChar(4000) // creator-specified art style / setting DNA reused across every in-chat scene image for visual consistency
   examples           String    @default("[]") @db.VarChar(8000) // JSON array of example dialogue turns [{user, character}], injected into prompt for character training
@@ -124,6 +128,8 @@ model Character {
   roleplayNotes      String    @default("") @db.VarChar(4000) // optional scenario hooks / boundaries for mature roleplay (private)
   voiceId            String?   @db.VarChar(64) // optional TTS voice override from the server voice catalog
   isPublic           Boolean   @default(false) // shared to the discovery gallery for other users to remix
+  likeCount          Int       @default(0) // cached Discover likes count
+  chatCount          Int       @default(0) // cached conversation/chat activity counter
   flagCount          Int       @default(0) // number of open reports filed against this character
   isHidden           Boolean   @default(false) // auto-hidden from Discover pending moderation review, or hidden by an admin
   // Whether this user has ever sent a message to this character with explicit
@@ -144,6 +150,8 @@ model Character {
   messages           Message[]
   conversations      Conversation[]
   pinnedMemories     PinnedMemory[]
+  loreEntries        LoreEntry[]
+  likes              CharacterLike[]
   reports            Report[]
 
   @@index([ownerId])
@@ -167,13 +175,17 @@ model Conversation {
   recallAfterCreatedAt  DateTime?
   recallAfterId         String    @default("") @db.VarChar(191)
   explicitEverUsed      Boolean   @default(false)
+  personaId             String?
+  persona               UserPersona? @relation(fields: [personaId], references: [id], onDelete: SetNull)
   createdAt             DateTime  @default(now())
   updatedAt             DateTime  @default(now())
   messages              Message[]
   pinnedMemories        PinnedMemory[]
+  loreEntries           LoreEntry[]
 
   @@index([characterId, userId, updatedAt])
   @@index([characterId, userId, createdAt])
+  @@index([personaId])
 }
 
 model Message {
@@ -216,6 +228,59 @@ model PinnedMemory {
 
   @@index([characterId, userId, createdAt])
   @@index([conversationId, createdAt])
+}
+
+// Reusable server-synced user roleplay personas (bindable per story).
+model UserPersona {
+  id            String         @id @default(uuid())
+  userId        String
+  user          User           @relation(fields: [userId], references: [id], onDelete: Cascade)
+  name          String         @db.VarChar(80)
+  gender        String?        @db.VarChar(60)
+  pronouns      String?        @db.VarChar(60)
+  details       String?        @db.Text
+  isDefault     Boolean        @default(false)
+  createdAt     DateTime       @default(now())
+  updatedAt     DateTime       @default(now())
+  conversations Conversation[]
+
+  @@index([userId, updatedAt])
+}
+
+// Keyword-triggered World Info / Lorebook entries (character-wide or story-scoped).
+model LoreEntry {
+  id             String        @id @default(uuid())
+  characterId    String
+  character      Character     @relation(fields: [characterId], references: [id], onDelete: Cascade)
+  userId         String
+  user           User          @relation(fields: [userId], references: [id], onDelete: Cascade)
+  conversationId String?
+  conversation   Conversation? @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  title          String        @db.VarChar(120)
+  keywords       String        @default("") @db.VarChar(500)
+  content        String        @db.Text
+  enabled        Boolean       @default(true)
+  alwaysActive   Boolean       @default(false)
+  priority       Int           @default(10)
+  createdAt      DateTime      @default(now())
+  updatedAt      DateTime      @default(now())
+
+  @@index([characterId, userId, priority])
+  @@index([conversationId])
+}
+
+// User likes on public Discover characters.
+model CharacterLike {
+  id          String    @id @default(uuid())
+  characterId String
+  character   Character @relation(fields: [characterId], references: [id], onDelete: Cascade)
+  userId      String
+  user        User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  createdAt   DateTime  @default(now())
+
+  @@unique([characterId, userId])
+  @@index([userId])
+  @@index([characterId])
 }
 
 // One row per Razorpay order this app has created (spark-pack purchase or

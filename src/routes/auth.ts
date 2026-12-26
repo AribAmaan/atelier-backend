@@ -688,4 +688,149 @@ router.post("/resend-verification", asyncHandler(async (req, res) => {
   return res.json({ ok: true, message: "Verification email sent." });
 }));
 
+// ---------------------------------------------------------------------------
+// Multi-Persona Manager: save up to 20 reusable personas synced server-side.
+// ---------------------------------------------------------------------------
+const MAX_USER_PERSONAS = 20;
+
+function serializePersona(p: any) {
+  return {
+    id: p.id,
+    name: p.name,
+    gender: p.gender ?? null,
+    pronouns: p.pronouns ?? null,
+    details: p.details ?? "",
+    isDefault: Boolean(p.isDefault),
+    createdAt: p.createdAt,
+    updatedAt: p.updatedAt,
+  };
+}
+
+router.get("/personas", asyncHandler(async (req, res) => {
+  const userId = await getCurrentUserId(req);
+  if (!userId) return res.status(401).json({ error: "Not signed in." });
+  const delegate = (prisma as any).userPersona;
+  if (!delegate || typeof delegate.findMany !== "function") {
+    return res.json({ personas: [] });
+  }
+  const rows = await delegate.findMany({
+    where: { userId },
+    orderBy: [{ isDefault: "desc" }, { updatedAt: "desc" }],
+  });
+  return res.json({ personas: (Array.isArray(rows) ? rows : []).map(serializePersona) });
+}));
+
+router.post("/personas", asyncHandler(async (req, res) => {
+  const userId = await getCurrentUserId(req);
+  if (!userId) return res.status(401).json({ error: "Not signed in." });
+  const delegate = (prisma as any).userPersona;
+  if (!delegate || typeof delegate.create !== "function") {
+    return res.status(503).json({ error: "Personas aren't available right now." });
+  }
+  const body = req.body ?? {};
+  const name = typeof body.name === "string" ? body.name.trim().slice(0, 80) : "";
+  if (!name) return res.status(400).json({ error: "Persona name is required." });
+  const gender = typeof body.gender === "string" ? body.gender.trim().slice(0, 60) || null : null;
+  const pronouns = typeof body.pronouns === "string" ? body.pronouns.trim().slice(0, 60) || null : null;
+  const details = typeof body.details === "string" ? body.details.trim().slice(0, 2000) : "";
+  const isDefault = body.isDefault === true;
+
+  if (typeof delegate.count === "function") {
+    const existingCount = await delegate.count({ where: { userId } });
+    if (existingCount >= MAX_USER_PERSONAS) {
+      return res.status(400).json({ error: `You can save up to ${MAX_USER_PERSONAS} personas.` });
+    }
+  }
+
+  const created = await prisma.$transaction(async tx => {
+    const personas = (tx as any).userPersona;
+    if (isDefault && typeof personas?.updateMany === "function") {
+      await personas.updateMany({ where: { userId, isDefault: true }, data: { isDefault: false } });
+    }
+    const row = await personas.create({
+      data: { userId, name, gender, pronouns, details, isDefault },
+    });
+    if (isDefault && typeof tx.user?.update === "function") {
+      await tx.user.update({
+        where: { id: userId },
+        data: { personaName: name, personaGender: gender, personaPronouns: pronouns, personaDetails: details || null },
+      });
+    }
+    return row;
+  });
+
+  return res.status(201).json({ persona: serializePersona(created) });
+}));
+
+const updatePersonaHandler = asyncHandler(async (req, res) => {
+  const userId = await getCurrentUserId(req);
+  if (!userId) return res.status(401).json({ error: "Not signed in." });
+  const delegate = (prisma as any).userPersona;
+  if (!delegate || typeof delegate.findUnique !== "function") {
+    return res.status(503).json({ error: "Personas aren't available right now." });
+  }
+  const existing = await delegate.findUnique({ where: { id: req.params.personaId } });
+  if (!existing || existing.userId !== userId) {
+    return res.status(404).json({ error: "Persona not found." });
+  }
+  const body = req.body ?? {};
+  const data: Record<string, unknown> = { updatedAt: new Date() };
+  if (body.name !== undefined) {
+    const name = typeof body.name === "string" ? body.name.trim().slice(0, 80) : "";
+    if (!name) return res.status(400).json({ error: "Persona name can't be empty." });
+    data.name = name;
+  }
+  if (body.gender !== undefined) {
+    data.gender = typeof body.gender === "string" ? body.gender.trim().slice(0, 60) || null : null;
+  }
+  if (body.pronouns !== undefined) {
+    data.pronouns = typeof body.pronouns === "string" ? body.pronouns.trim().slice(0, 60) || null : null;
+  }
+  if (body.details !== undefined) {
+    data.details = typeof body.details === "string" ? body.details.trim().slice(0, 2000) : "";
+  }
+  if (body.isDefault !== undefined) {
+    data.isDefault = body.isDefault === true;
+  }
+
+  const updated = await prisma.$transaction(async tx => {
+    const personas = (tx as any).userPersona;
+    if (data.isDefault === true && typeof personas?.updateMany === "function") {
+      await personas.updateMany({ where: { userId, isDefault: true, id: { not: existing.id } }, data: { isDefault: false } });
+    }
+    const row = await personas.update({ where: { id: existing.id }, data });
+    if (row.isDefault && typeof tx.user?.update === "function") {
+      await tx.user.update({
+        where: { id: userId },
+        data: {
+          personaName: row.name,
+          personaGender: row.gender ?? null,
+          personaPronouns: row.pronouns ?? null,
+          personaDetails: row.details || null,
+        },
+      });
+    }
+    return row;
+  });
+
+  return res.json({ persona: serializePersona(updated) });
+});
+router.patch("/personas/:personaId", updatePersonaHandler);
+router.put("/personas/:personaId", updatePersonaHandler);
+
+router.delete("/personas/:personaId", asyncHandler(async (req, res) => {
+  const userId = await getCurrentUserId(req);
+  if (!userId) return res.status(401).json({ error: "Not signed in." });
+  const delegate = (prisma as any).userPersona;
+  if (!delegate || typeof delegate.findUnique !== "function") {
+    return res.status(503).json({ error: "Personas aren't available right now." });
+  }
+  const existing = await delegate.findUnique({ where: { id: req.params.personaId } });
+  if (!existing || existing.userId !== userId) {
+    return res.status(404).json({ error: "Persona not found." });
+  }
+  await delegate.delete({ where: { id: existing.id } });
+  return res.json({ ok: true, deletedId: existing.id });
+}));
+
 export default router;

@@ -5,6 +5,7 @@ import { getCurrentUserId } from "../lib/auth";
 import { checkRateLimit } from "../lib/rateLimit";
 import { draftCharacterWithFallback, listAvailableProviders } from "../lib/providers";
 import { getCatalogVoice, isCatalogVoiceId, listVoiceCatalog } from "../lib/providers/tts";
+import { MAX_LORE_CONTENT_LENGTH, MAX_LORE_ENTRIES_PER_CHARACTER, MAX_LORE_KEYWORDS_LENGTH, MAX_LORE_TITLE_LENGTH } from "../lib/lorebook";
 import { userFacingError } from "../lib/userFacingErrors";
 
 
@@ -35,6 +36,7 @@ type CharacterInput = {
   examples: string;
   tags: string;
   voiceId: string | null;
+  alternateGreetings?: string | null;
 };
 
 function parseVoiceIdInput(raw: unknown): { value?: string | null; error?: string } {
@@ -142,6 +144,56 @@ function parseTags(value: unknown): string {
   return JSON.stringify(sanitized);
 }
 
+function parseAlternateGreetings(value: unknown): string | null | undefined {
+  if (value === undefined) return undefined;
+  if (value === null) return null;
+  let list: unknown;
+  if (Array.isArray(value)) {
+    list = value;
+  } else if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!trimmed) return null;
+    try {
+      list = JSON.parse(trimmed);
+    } catch {
+      return null;
+    }
+  } else {
+    return null;
+  }
+  if (!Array.isArray(list)) return null;
+  const sanitized = list
+    .filter((item): item is string => typeof item === "string")
+    .map((s) => s.trim().slice(0, 2000))
+    .filter(Boolean)
+    .slice(0, 10);
+  return sanitized.length > 0 ? JSON.stringify(sanitized) : null;
+}
+
+function parseImportedLoreEntries(raw: unknown): { title: string; keywords: string; content: string; alwaysActive: boolean; priority: number }[] {
+  if (!Array.isArray(raw)) return [];
+  const out: { title: string; keywords: string; content: string; alwaysActive: boolean; priority: number }[] = [];
+  for (const item of raw.slice(0, MAX_LORE_ENTRIES_PER_CHARACTER)) {
+    if (!item || typeof item !== "object") continue;
+    const obj = item as Record<string, unknown>;
+    const content = typeof obj.content === "string" ? obj.content.trim().slice(0, MAX_LORE_CONTENT_LENGTH) : "";
+    if (!content) continue;
+    const title = (typeof obj.title === "string" && obj.title.trim() ? obj.title.trim() : "Lore entry").slice(0, MAX_LORE_TITLE_LENGTH);
+    const rawKeywords = Array.isArray(obj.keywords)
+      ? obj.keywords.filter((k): k is string => typeof k === "string").join(", ")
+      : typeof obj.keywords === "string"
+        ? obj.keywords
+        : "";
+    const keywords = rawKeywords.trim().slice(0, MAX_LORE_KEYWORDS_LENGTH);
+    const alwaysActive = obj.alwaysActive === true || obj.constant === true;
+    const priority = typeof obj.priority === "number" && Number.isFinite(obj.priority)
+      ? Math.max(0, Math.min(100, Math.round(obj.priority)))
+      : 10;
+    out.push({ title, keywords, content, alwaysActive, priority });
+  }
+  return out;
+}
+
 function parseCharacterInput(body: unknown): { data?: CharacterInput; error?: string } {
   if (typeof body !== "object" || body === null) {
     return { error: "Each entry must be an object." };
@@ -169,6 +221,7 @@ function parseCharacterInput(body: unknown): { data?: CharacterInput; error?: st
   const scenePromptTemplate = cleanPrompt(raw.scenePromptTemplate);
   const examples = parseExamples(raw.examples);
   const tags = parseTags(raw.tags);
+  const alternateGreetings = parseAlternateGreetings(raw.alternateGreetings);
   // Strict `voiceId` keeps its catalog-only contract; the short `voice` alias
   // is consulted only when `voiceId` is omitted.
   const parsedVoice = raw.voiceId !== undefined
@@ -199,6 +252,7 @@ function parseCharacterInput(body: unknown): { data?: CharacterInput; error?: st
       examples,
       tags,
       voiceId: parsedVoice.value ?? null,
+      ...(alternateGreetings !== undefined ? { alternateGreetings } : {}),
     },
   };
 }
@@ -371,6 +425,28 @@ router.post("/import", asyncHandler(async (req, res) => {
     const character = await prisma.character.create({
       data: { ownerId: userId, ...parsed.data },
     });
+    const importedLore = parseImportedLoreEntries((raw[i] as Record<string, unknown>)?.loreEntries);
+    const loreDelegate = (prisma as any).loreEntry;
+    if (importedLore.length > 0 && loreDelegate && typeof loreDelegate.create === "function") {
+      for (const entry of importedLore) {
+        try {
+          await loreDelegate.create({
+            data: {
+              characterId: character.id,
+              userId,
+              title: entry.title,
+              keywords: entry.keywords,
+              content: entry.content,
+              alwaysActive: entry.alwaysActive,
+              priority: entry.priority,
+              enabled: true,
+            },
+          });
+        } catch {
+          // Non-fatal on partial mock doubles or duplicate constraints.
+        }
+      }
+    }
     created.push(character);
   }
 
@@ -432,12 +508,15 @@ router.get("/discover", asyncHandler(async (req, res) => {
       personality: true,
       backstory: true,
       greeting: true,
+      alternateGreetings: true,
       avatarPrompt: true,
       scenePromptTemplate: true,
       examples: true,
       tags: true,
       isExplicit: true,
       isPublic: true,
+      likeCount: true,
+      chatCount: true,
       voiceId: true,
       remixOfId: true,
       createdAt: true,
@@ -495,15 +574,51 @@ router.get("/discover", asyncHandler(async (req, res) => {
     templateMessageCounts.set(rootId, (templateMessageCounts.get(rootId) ?? 0) + activity._count._all);
   }
 
+  const likedIds = new Set<string>();
+  const likeDelegate = (prisma as any).characterLike;
+  if (characters.length > 0 && likeDelegate && typeof likeDelegate.findMany === "function") {
+    try {
+      const likes = await likeDelegate.findMany({
+        where: { userId, characterId: { in: characters.map((c) => c.id) } },
+        select: { characterId: true },
+      });
+      if (Array.isArray(likes)) {
+        for (const l of likes) {
+          if (typeof l?.characterId === "string") likedIds.add(l.characterId);
+        }
+      }
+    } catch {
+      // Non-fatal if like lookup is unavailable on test doubles.
+    }
+  }
+
   const now = Date.now();
   const withStats = characters.map((c) => {
     const remixCount = c._count.remixes;
+    const likeCount = typeof (c as any).likeCount === "number" ? (c as any).likeCount : 0;
+    const chatCount = typeof (c as any).chatCount === "number" ? (c as any).chatCount : 0;
     const recentMessages = templateMessageCounts.get(c.id) ?? 0;
     const ageDays = (now - c.createdAt.getTime()) / (24 * 60 * 60 * 1000);
-    const trendScore = recentMessages * 3 + remixCount * 10 - Math.min(ageDays, 30) * 0.5;
+    const trendScore = recentMessages * 3 + remixCount * 10 + likeCount * 5 + chatCount * 2 - Math.min(ageDays, 30) * 0.5;
     const { _count, ...rest } = c;
-    return withVoiceAlias({ ...rest, remixCount, trendScore });
+    return withVoiceAlias({
+      ...rest,
+      likeCount,
+      chatCount,
+      likedByMe: likedIds.has(c.id),
+      remixCount,
+      trendScore,
+    });
   });
+
+  const sort = typeof req.query.sort === "string" ? req.query.sort.trim().toLowerCase() : "";
+  if (sort === "trending") {
+    withStats.sort((a, b) => b.trendScore - a.trendScore);
+  } else if (sort === "popular") {
+    withStats.sort((a, b) => (b.likeCount * 3 + b.chatCount + b.remixCount * 4) - (a.likeCount * 3 + a.chatCount + a.remixCount * 4));
+  } else if (sort === "remixes") {
+    withStats.sort((a, b) => b.remixCount - a.remixCount);
+  }
 
   return res.json({ characters: withStats });
 }));
@@ -595,6 +710,7 @@ router.put("/:id", asyncHandler(async (req, res) => {
   const scenePromptTemplate = cleanPrompt(body.scenePromptTemplate, existing.scenePromptTemplate ?? "");
   const examples = typeof body.examples === "string" || Array.isArray(body.examples) ? parseExamples(body.examples) : existing.examples;
   const tags = typeof body.tags === "string" || Array.isArray(body.tags) ? parseTags(body.tags) : existing.tags;
+  const parsedAlternateGreetings = parseAlternateGreetings(body.alternateGreetings);
   let voiceId: string | null = existing.voiceId ?? null;
   if (body.voiceId !== undefined) {
     const parsedVoice = parseVoiceIdInput(body.voiceId);
@@ -637,6 +753,7 @@ router.put("/:id", asyncHandler(async (req, res) => {
       examples,
       tags,
       voiceId,
+      ...(parsedAlternateGreetings !== undefined ? { alternateGreetings: parsedAlternateGreetings } : {}),
     },
   });
 
@@ -674,6 +791,7 @@ router.post("/:id/remix", asyncHandler(async (req, res) => {
       personality: source.personality,
       backstory: source.backstory,
       greeting: source.greeting,
+      ...((source as any).alternateGreetings ? { alternateGreetings: (source as any).alternateGreetings } : {}),
       avatarEmoji: source.avatarEmoji,
       avatarUrl: source.avatarUrl,
       backgroundUrl: source.backgroundUrl,
@@ -690,6 +808,50 @@ router.post("/:id/remix", asyncHandler(async (req, res) => {
   });
 
   return res.json({ character: withVoiceAlias(character) });
+}));
+
+// POST /api/characters/:id/like — toggle a like on a public (or owned) character.
+router.post("/:id/like", asyncHandler(async (req, res) => {
+  const userId = await getCurrentUserId(req);
+  if (!userId) return res.status(401).json({ error: "Not signed in." });
+
+  const limit = checkRateLimit(`like:${userId}`, 60, 60);
+  if (limit.limited) {
+    res.set("Retry-After", String(limit.retryAfterSeconds));
+    return res.status(429).json({ error: "Slow down a bit before liking more characters." });
+  }
+
+  const target = await prisma.character.findUnique({ where: { id: req.params.id } });
+  if (!target || ((!target.isPublic || target.isHidden) && target.ownerId !== userId)) {
+    return res.status(404).json({ error: "Character not found." });
+  }
+  const likeDelegate = (prisma as any).characterLike;
+  if (!likeDelegate || typeof likeDelegate.findUnique !== "function") {
+    return res.status(503).json({ error: "Likes aren't available right now." });
+  }
+
+  const result = await prisma.$transaction(async tx => {
+    const likes = (tx as any).characterLike;
+    const existing = await likes.findUnique({
+      where: { characterId_userId: { characterId: target.id, userId } },
+    });
+    if (existing) {
+      await likes.delete({ where: { id: existing.id } });
+      const count = typeof likes.count === "function"
+        ? await likes.count({ where: { characterId: target.id } })
+        : Math.max(0, ((target as any).likeCount ?? 1) - 1);
+      await tx.character.update({ where: { id: target.id }, data: { likeCount: count } });
+      return { liked: false, likeCount: count };
+    }
+    await likes.create({ data: { characterId: target.id, userId } });
+    const count = typeof likes.count === "function"
+      ? await likes.count({ where: { characterId: target.id } })
+      : ((target as any).likeCount ?? 0) + 1;
+    await tx.character.update({ where: { id: target.id }, data: { likeCount: count } });
+    return { liked: true, likeCount: count };
+  });
+
+  return res.json(result);
 }));
 
 export default router;

@@ -11,6 +11,7 @@ import {
 } from "./groq";
 import type { TtsVoice } from "./groq";
 import { streamNvidiaChat, completeNvidiaChat, isNvidiaConfigured, getNvidiaKeys } from "./nvidia";
+import { streamOpenRouterChat, completeOpenRouterChat, getOpenRouterKeys } from "./openrouter";
 import { streamSambanovaChat, completeSambanovaChat, isSambanovaConfigured, getSambanovaKeys } from "./sambanova";
 import { streamCloudflareChat, completeCloudflareChat, isCloudflareChatConfigured } from "./cloudflareChat";
 import { streamOllamaChat, completeOllamaChat, isOllamaAvailable } from "./ollama";
@@ -27,6 +28,7 @@ import { hazelnutContextEnabled } from "../hazelnutContext";
 import { formatRoleplayInput, ROLEPLAY_INPUT_RULES, ROLEPLAY_MEMORY_RULES } from "../roleplayInput";
 
 import { CONVERSATION_AWARENESS_RULES, CONTINUITY_MEMORY_RULES, buildCharacterSetup } from "../conversationAwareness";
+import { buildLorebookBlock, type LoreEntryRecord } from "../lorebook";
 
 type ChatMessage = { role: "system" | "user" | "assistant"; content: string };
 
@@ -47,6 +49,8 @@ export type RoleplayPromptOptions = {
   userPersona?: UserPersona | null;
   /** User-curated pinned memories for this character/conversation. */
   pinnedMemories?: string[] | null;
+  /** Keyword-triggered lorebook / world info entries active for this turn. */
+  loreEntries?: LoreEntryRecord[] | null;
   /** True only when the recent exchange establishes consensual adult intimacy. */
   matureSceneActive?: boolean;
   spiceLevel?: SpiceLevel;
@@ -223,7 +227,14 @@ const SAFETY_FOOTER = "";
  * removed so loops ("Main tumhe kabhi jaane nahi dungi..." every turn) never
  * reach the user or the saved history that would reinforce the loop.
  */
-export function cleanAssistantResponse(text: string, intelligence = 5, recentAssistant: string[] = [], characterName = ""): string {
+export function cleanAssistantResponse(
+  text: string,
+  intelligence = 5,
+  recentAssistant: string[] = [],
+  characterName = "",
+  maxWordsOverride?: number,
+  minWordsOverride?: number
+): string {
   if (!text) return text;
   let cleaned = text.replace(/\r\n/g, "\n").trim();
   cleaned = stripLeakedMeta(cleaned);
@@ -243,7 +254,9 @@ export function cleanAssistantResponse(text: string, intelligence = 5, recentAss
   // authoritative saved/final reply so provider verbosity can never turn a
   // Choco Hazelnut 105–130 word envelope into a 170–200 word response.
   const profile = replyProfile(intelligence);
-  cleaned = clampReplyToWordCeiling(cleaned, profile.maxWords, profile.minWords);
+  const maxWords = typeof maxWordsOverride === "number" && maxWordsOverride > 0 ? maxWordsOverride : profile.maxWords;
+  const minWords = typeof minWordsOverride === "number" && minWordsOverride >= 0 ? minWordsOverride : profile.minWords;
+  cleaned = clampReplyToWordCeiling(cleaned, maxWords, minWords);
 
   // Last: never leave an action open, or the client italicises what follows.
   return closeDanglingAsterisks(cleaned).trim();
@@ -448,6 +461,7 @@ export function buildSystemPrompt(
   const intelligence = engine?.intelligence ?? 5;
   const userPersonaBlock = buildUserPersonaBlock(opts.userPersona);
   const pinnedMemoriesBlock = buildPinnedMemoriesBlock(opts.pinnedMemories);
+  const lorebookBlock = buildLorebookBlock(opts.loreEntries);
 
   if (engine?.id === PREMIUM_ENGINE_ID && hazelnutContextEnabled()) {
     // Preserve authored persona and boundaries in full. Only repeated generic
@@ -467,7 +481,7 @@ ${CONVERSATION_AWARENESS_RULES}
 ${buildMatureEngagementBlock(Boolean(opts.explicitMode), Boolean(opts.matureSceneActive))}
 ${craftDepthLine(intelligence)}
 ${opts.voiceNotes?.trim() ? `CHOCO HAZELNUT VOICE NOTES: ${truncatePromptText(opts.voiceNotes.trim(), 1800)}\n` : ""}CHARACTER DATA: ${JSON.stringify({ name: character.name, personality: character.personality, backstory: character.backstory, notes: character.roleplayNotes || "" })}
-${buildCharacterSetup(character)}${userPersonaBlock}${pinnedMemoriesBlock}${examples.length ? `VOICE EXAMPLES (not current events): ${JSON.stringify(examples)}\n` : ""}${opts.deferReplyGuidance ? "" : buildReplyGuidance(intelligence) + "\n"}${character.memorySummary?.trim() ? `EARLIER MEMORY (may be incomplete or outdated):\n${character.memorySummary.trim()}\n` : ""}${buildTimeAwarenessBlock(opts.minutesSinceLastMessage, intelligence)}`;
+${buildCharacterSetup(character)}${userPersonaBlock}${pinnedMemoriesBlock}${lorebookBlock}${examples.length ? `VOICE EXAMPLES (not current events): ${JSON.stringify(examples)}\n` : ""}${opts.deferReplyGuidance ? "" : buildReplyGuidance(intelligence) + "\n"}${character.memorySummary?.trim() ? `EARLIER MEMORY (may be incomplete or outdated):\n${character.memorySummary.trim()}\n` : ""}${buildTimeAwarenessBlock(opts.minutesSinceLastMessage, intelligence)}`;
   }
 
   const memoryBlock = character.memorySummary?.trim()
@@ -521,7 +535,7 @@ Portray the fictional character "${character.name}" in this conversation. Write 
 
 ${examplesBlock}Persona: ${character.personality}
 Background: ${character.backstory}
-${notesBlock}${buildCharacterSetup(character)}${userPersonaBlock}${pinnedMemoriesBlock}${personaGuardBlock}
+${notesBlock}${buildCharacterSetup(character)}${userPersonaBlock}${pinnedMemoriesBlock}${lorebookBlock}${personaGuardBlock}
 ${behaviorBlock}
 ${naturalTurnBlock}
 ${lengthBlock}
@@ -647,6 +661,9 @@ function envSeconds(name: string, def: number): number {
 // per-request. NVIDIA, SambaNova, and Groq each get multiple independent
 // breakers, one per key slot, so key #1 getting rate-limited doesn't drag
 // key #2's breaker down with it.
+const openrouter1Breaker = new ProviderBreaker("OpenRouter #1", { cooldownSeconds: 45, timeoutTripThreshold: 2, timeoutCooldownSeconds: 20 }, "OPENROUTER");
+const openrouter2Breaker = new ProviderBreaker("OpenRouter #2", { cooldownSeconds: 45, timeoutTripThreshold: 2, timeoutCooldownSeconds: 20 }, "OPENROUTER");
+const openrouter3Breaker = new ProviderBreaker("OpenRouter #3", { cooldownSeconds: 45, timeoutTripThreshold: 2, timeoutCooldownSeconds: 20 }, "OPENROUTER");
 const nvidia1Breaker = new ProviderBreaker("NVIDIA #1", { cooldownSeconds: 60, timeoutTripThreshold: 2, timeoutCooldownSeconds: 20 }, "NVIDIA");
 const nvidia2Breaker = new ProviderBreaker("NVIDIA #2", { cooldownSeconds: 60, timeoutTripThreshold: 2, timeoutCooldownSeconds: 20 }, "NVIDIA");
 const nvidia3Breaker = new ProviderBreaker("NVIDIA #3", { cooldownSeconds: 60, timeoutTripThreshold: 2, timeoutCooldownSeconds: 20 }, "NVIDIA");
@@ -658,7 +675,7 @@ const groq3Breaker = new ProviderBreaker("Groq #3", { cooldownSeconds: 60, timeo
 const groq4Breaker = new ProviderBreaker("Groq #4", { cooldownSeconds: 60, timeoutTripThreshold: 2, timeoutCooldownSeconds: 20 }, "GROQ");
 const cloudflareChatBreaker = new ProviderBreaker("Cloudflare Chat", { cooldownSeconds: 60, timeoutTripThreshold: 2, timeoutCooldownSeconds: 20 }, "CLOUDFLARE_CHAT");
 
-type CandidateFamily = "nvidia" | "groq" | "sambanova" | "cloudflare" | "ollama";
+type CandidateFamily = "openrouter" | "nvidia" | "groq" | "sambanova" | "cloudflare" | "ollama";
 
 type Candidate = {
   name: string;
@@ -777,11 +794,26 @@ function buildChain(params?: GenParams): Candidate[] {
   // Build all keyed provider candidates first, then append them in one
   // canonical order. Keeping a single order prevents engine-specific flags
   // from accidentally changing provider priority. Ollama remains last.
+  const openrouterTimeoutMs = envSeconds("OPENROUTER_TIMEOUT_SECONDS", 18) * 1000;
   const nvidiaTimeoutMs = envSeconds("NVIDIA_TIMEOUT_SECONDS", 14) * 1000;
   const groqTimeoutMs = envSeconds("GROQ_TIMEOUT_SECONDS", 8) * 1000;
   const sambanovaTimeoutMs = envSeconds("SAMBANOVA_TIMEOUT_SECONDS", 6) * 1000;
   const cloudflareTimeoutMs = envSeconds("CLOUDFLARE_CHAT_TIMEOUT_SECONDS", 5) * 1000;
   const ollamaTimeoutMs = envSeconds("OLLAMA_TIMEOUT_SECONDS", 30) * 1000;
+
+  const openrouterCandidates: Candidate[] = getOpenRouterKeys().map(({ key, slot }) => {
+    const breaker = [openrouter1Breaker, openrouter2Breaker, openrouter3Breaker][slot - 1];
+    return {
+      name: breaker.name,
+      slot,
+      family: "openrouter",
+      timeoutMs: openrouterTimeoutMs,
+      breaker,
+      isAvailable: () => true,
+      stream: (messages, onToken, clientSignal, attemptParams = params) => streamOpenRouterChat(messages, onToken, key, openrouterTimeoutMs, clientSignal, attemptParams),
+      complete: (messages) => completeOpenRouterChat(messages, key, openrouterTimeoutMs, params),
+    };
+  });
 
   const nvidiaCandidates: Candidate[] = getNvidiaKeys().map(({ key, slot }) => {
     const breaker = [nvidia1Breaker, nvidia2Breaker, nvidia3Breaker][slot - 1];
@@ -828,9 +860,9 @@ function buildChain(params?: GenParams): Candidate[] {
   });
 
   // Canonical chat fallback order for every engine:
-  // NVIDIA -> Groq -> SambaNova -> Cloudflare -> Ollama.
+  // OpenRouter/Dedicated RP (when configured) -> NVIDIA -> Groq -> SambaNova -> Cloudflare -> Ollama.
   // Multiple configured keys stay adjacent inside their provider family.
-  chain.push(...nvidiaCandidates, ...groqCandidates, ...sambanovaCandidates);
+  chain.push(...openrouterCandidates, ...nvidiaCandidates, ...groqCandidates, ...sambanovaCandidates);
 
   if (isCloudflareChatConfigured()) {
     chain.push({

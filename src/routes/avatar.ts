@@ -42,6 +42,7 @@ const pollinationsBreaker = new ProviderBreaker("Pollinations", { cooldownSecond
 // Cloudflare's free tier runs out of daily neurons; once it does, every request
 // would waste a round trip on a guaranteed failure, so skip it for a while.
 const cloudflareBreaker = new ProviderBreaker("Cloudflare", { cooldownSeconds: 120, timeoutTripThreshold: 3, timeoutCooldownSeconds: 30 }, "CLOUDFLARE_IMAGE");
+const customImageApiBreaker = new ProviderBreaker("CustomImageAPI", { cooldownSeconds: 45, timeoutTripThreshold: 2, timeoutCooldownSeconds: 20 }, "CUSTOM_IMAGE");
 const CLOUDFLARE_QUOTA_RE = /daily free allocation|neurons|\b4006\b/i;
 const POLLINATIONS_LIMIT_RE = /FREE_LIMIT|SERVICE_UNAVAILABLE|API error (?:402|503)\b/i;
 // Don't start another provider (or Pollinations retry) with less time than this left.
@@ -190,6 +191,91 @@ function buildBackgroundPrompt(
   return parts.join(" ");
 }
 
+function isCustomImageApiConfigured(): boolean {
+  return Boolean(process.env.IMAGE_API_URL?.trim() && process.env.IMAGE_API_KEY?.trim());
+}
+
+/**
+ * Optional paid OpenAI-compatible image endpoint (e.g. Together Flux, Venice,
+ * Fireworks, RunPod Serverless, Fal proxy). Completely inert unless both
+ * IMAGE_API_URL and IMAGE_API_KEY are set in Render env vars.
+ */
+async function generateCustomApiImage(
+  prompt: string,
+  kind: "avatar" | "background" | "scene",
+  timeoutMs: number
+): Promise<Buffer> {
+  const endpoint = process.env.IMAGE_API_URL!.trim();
+  const apiKey = process.env.IMAGE_API_KEY!.trim();
+  const model = process.env.IMAGE_API_MODEL?.trim() || "black-forest-labs/FLUX.1-schnell";
+  const size = kind === "background" ? "1344x768" : "1024x1024";
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), Math.max(5_000, timeoutMs));
+  try {
+    const res = await fetch(endpoint, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        model,
+        prompt,
+        n: 1,
+        size,
+        response_format: "b64_json",
+      }),
+      signal: controller.signal,
+    });
+    if (!res.ok) {
+      const text = await res.text().catch(() => "");
+      throw new Error(`CustomImageAPI error ${res.status}: ${text.slice(0, 200)}`);
+    }
+    const json = (await res.json()) as { data?: Array<{ b64_json?: string; url?: string }> };
+    const first = json?.data?.[0];
+    if (first?.b64_json) {
+      return Buffer.from(first.b64_json, "base64");
+    }
+    if (first?.url) {
+      const { body } = await requestMediaResource(first.url, {}, "CustomImageAPI", Math.max(5_000, timeoutMs));
+      return body;
+    }
+    throw new Error("CustomImageAPI returned no image payload");
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export function buildSceneImagePrompt(
+  character: {
+    name: string;
+    tagline?: string | null;
+    personality?: string | null;
+    avatarPrompt?: string | null;
+    scenePromptTemplate?: string | null;
+  },
+  sceneContext: string,
+  opts: { mode?: "scene" | "selfie"; customPrompt?: string } = {}
+): string {
+  const parts: string[] = [];
+  if (opts.mode === "selfie") {
+    parts.push(`Candid eye-level close-up selfie photograph of ${character.name}, natural lighting, expressive face.`);
+  }
+  if (character.avatarPrompt?.trim()) {
+    parts.push(character.avatarPrompt.trim().slice(0, 900));
+  } else {
+    parts.push(`Character ${character.name}${character.tagline ? `, ${character.tagline}` : ""}.`);
+  }
+  if (character.scenePromptTemplate?.trim()) {
+    parts.push(character.scenePromptTemplate.trim().slice(0, 600));
+  }
+  const activeBeat = (opts.customPrompt?.trim() || sceneContext || "").replace(/\s+/g, " ").trim().slice(0, 500);
+  if (activeBeat) {
+    parts.push(`Current moment: ${activeBeat}`);
+  }
+  return parts.join(" ").slice(0, 1800);
+}
+
 // ---------------------------------------------------------------------------
 // Image generation
 // ---------------------------------------------------------------------------
@@ -225,9 +311,9 @@ export async function processImageGen(data: ImageGenJobData): Promise<ImageGenJo
     const pollinationsAttempt: ProviderAttempt = {
       name: "pollinations",
       timeoutMs,
-      run: (t) => kind === "avatar"
-        ? withPollinationsRetry((per) => generatePollinationsAvatar({ isExplicit }, prompt, per), t)
-        : withPollinationsRetry((per) => generatePollinationsBackground(isExplicit, prompt, per), t),
+      run: (t) => kind === "background"
+        ? withPollinationsRetry((per) => generatePollinationsBackground(isExplicit, prompt, per), t)
+        : withPollinationsRetry((per) => generatePollinationsAvatar({ isExplicit }, prompt, per), t),
       breaker: pollinationsBreaker,
     };
     const cloudflareAttempt: ProviderAttempt = {
@@ -239,14 +325,23 @@ export async function processImageGen(data: ImageGenJobData): Promise<ImageGenJo
       run: (t) => generateCloudflareImage(
         prompt,
         t,
-        kind === "avatar" ? { width: 1024, height: 1024 } : { width: 1536, height: 864 }
+        kind === "background" ? { width: 1536, height: 864 } : { width: 1024, height: 1024 }
       ),
       breaker: cloudflareBreaker,
     };
+    const customApiAttempt: ProviderAttempt | null = isCustomImageApiConfigured()
+      ? {
+          name: "custom-image-api",
+          timeoutMs,
+          run: (t) => generateCustomApiImage(prompt, kind, t),
+          breaker: customImageApiBreaker,
+        }
+      : null;
 
-    const chain: ProviderAttempt[] = isExplicit
+    const baseChain: ProviderAttempt[] = isExplicit
       ? [pollinationsAttempt, cloudflareAttempt]
       : [cloudflareAttempt, pollinationsAttempt];
+    const chain: ProviderAttempt[] = customApiAttempt ? [customApiAttempt, ...baseChain] : baseChain;
 
     const errors: string[] = [];
 

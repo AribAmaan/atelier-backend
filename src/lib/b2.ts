@@ -72,15 +72,15 @@ function getProxyUrlBase(): string {
   return base.replace(/\/$/, "");
 }
 
-export async function uploadAvatarBuffer(buffer: Buffer, publicId: string): Promise<string> {
+async function uploadImageBufferToFolder(buffer: Buffer, folder: "avatars" | "scenes", publicId: string): Promise<string> {
   const image = await inspectImage(buffer);
   const s3 = getClient();
   const bucket = getBucketName();
 
-  // Mirror the old Cloudinary "atelier/avatars/<publicId>" layout, and make
+  // Mirror the old Cloudinary "atelier/<folder>/<publicId>" layout, and make
   // sure the key is unique even if callers reuse a publicId.
   const safeId = `${publicId.replace(/[^a-zA-Z0-9_-]/g, "-").slice(0, 160)}-${randomUUID().slice(0, 8)}.${image.extension}`;
-  const key = `atelier/avatars/${safeId}`;
+  const key = `atelier/${folder}/${safeId}`;
 
   await s3.send(
     new PutObjectCommand({
@@ -93,4 +93,12 @@ export async function uploadAvatarBuffer(buffer: Buffer, publicId: string): Prom
 
   // Proxy URL, not the raw B2 endpoint — bucket stays private.
   return `${getProxyUrlBase()}/api/images/${encodeURIComponent(key)}`;
+}
+
+export async function uploadAvatarBuffer(buffer: Buffer, publicId: string): Promise<string> {
+  return uploadImageBufferToFolder(buffer, "avatars", publicId);
+}
+
+export async function uploadSceneBuffer(buffer: Buffer, publicId: string): Promise<string> {
+  return uploadImageBufferToFolder(buffer, "scenes", publicId);
 }

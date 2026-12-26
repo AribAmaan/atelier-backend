@@ -1,7 +1,7 @@
 export type ImageGenJobData = {
   prompt: string;
   isExplicit: boolean;
-  kind: "avatar" | "background";
+  kind: "avatar" | "background" | "scene";
 };
 
 export type ImageGenJobResult = {

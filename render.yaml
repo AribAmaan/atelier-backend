@@ -58,6 +58,26 @@ services:
         value: "75"
       - key: CLOUDFLARE_IMAGE_MODEL
         value: "@cf/black-forest-labs/flux-2-klein-4b"
+      # Optional paid OpenAI-compatible image provider (Together Flux / Venice / RunPod).
+      # Inert until both IMAGE_API_URL and IMAGE_API_KEY are set.
+      - key: IMAGE_API_URL
+        sync: false
+      - key: IMAGE_API_KEY
+        sync: false
+      - key: IMAGE_API_MODEL
+        sync: false
+      # Optional dedicated/paid RP LLM provider (OpenRouter / DeepInfra / Featherless / Together).
+      # Inert until OPENROUTER_API_KEY is set; sits ahead of NVIDIA/Groq/SambaNova when enabled.
+      - key: OPENROUTER_API_KEY
+        sync: false
+      - key: OPENROUTER_API_KEY_2
+        sync: false
+      - key: OPENROUTER_BASE_URL
+        sync: false
+      - key: OPENROUTER_MODEL
+        sync: false
+      - key: OPENROUTER_PREMIUM_MODEL
+        sync: false
       - key: GROQ_API_KEY
         sync: false
       - key: GROQ_API_KEY_2
