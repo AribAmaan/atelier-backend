@@ -24,7 +24,7 @@ import {
 } from "../lib/providers";
 import { ReplyStreamCleaner } from "../lib/providers/streamCleanup";
 import { isRepeatRequest } from "../lib/providers/replyRepeat";
-import { estimateTokens, hazelnutContextEnabled, buildRecallQuery, recallTerms, selectHazelnutContext, hazelnutMinHistoryTokens } from "../lib/hazelnutContext";
+import { estimateTokens, hazelnutContextEnabled, buildRecallQuery, recallTerms, expandRecallSearchTerms, hasMemoryCallbackCue, selectHazelnutContext, hazelnutMinHistoryTokens } from "../lib/hazelnutContext";
 import { withTokenAccounting } from "../lib/providers/tokenStats";
 import { planReply, parseReplyLengthPreference } from "../lib/providers/replyPolicy";
 import { buildDirectorTailNote, buildRoleplayTurnGuard, detectSpeakerHandoff, formatRoleplayInput, insertDirectorNote, sanitizeSceneDirective } from "../lib/roleplayInput";
@@ -481,7 +481,7 @@ async function fetchOlderHistoryRecall(options: {
   scope: MemoryScope;
 }): Promise<Array<{ id: string; role: string; content: string; createdAt: Date }>> {
   const { characterId, userId, conversation, oldest, terms, scope } = options;
-  if (!oldest || terms.length === 0 || typeof (prisma.message as any).findMany !== "function") return [];
+  if (!oldest || typeof (prisma.message as any).findMany !== "function") return [];
   const conversationFilter = conversation ? { conversationId: conversation.id } : {};
   const olderClause = {
     OR: [
@@ -499,7 +499,7 @@ async function fetchOlderHistoryRecall(options: {
         AND: [olderClause, ...cutoffClause],
       },
       orderBy: [{ createdAt: "desc" }, { id: "desc" }],
-      take: 24,
+      take: 32,
       select: { id: true, role: true, content: true, createdAt: true },
     });
     for (const row of recentOlder ?? []) results.set(row.id, row);
@@ -509,23 +509,26 @@ async function fetchOlderHistoryRecall(options: {
     console.warn("[hazelnut-context] Recent older-history lookup unavailable.");
   }
 
-  try {
-    const keywordOlder = await prisma.message.findMany({
-      where: {
-        characterId, userId, ...conversationFilter,
-        AND: [
-          olderClause,
-          { OR: terms.map(term => ({ content: { contains: term } })) },
-          ...cutoffClause,
-        ],
-      },
-      orderBy: [{ createdAt: "desc" }, { id: "desc" }],
-      take: 16,
-      select: { id: true, role: true, content: true, createdAt: true },
-    });
-    for (const row of keywordOlder ?? []) results.set(row.id, row);
-  } catch {
-    console.warn("[hazelnut-context] Older-history lookup unavailable.");
+  const expandedTerms = expandRecallSearchTerms(terms);
+  if (expandedTerms.length > 0) {
+    try {
+      const keywordOlder = await prisma.message.findMany({
+        where: {
+          characterId, userId, ...conversationFilter,
+          AND: [
+            olderClause,
+            { OR: expandedTerms.map(term => ({ content: { contains: term } })) },
+            ...cutoffClause,
+          ],
+        },
+        orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+        take: 24,
+        select: { id: true, role: true, content: true, createdAt: true },
+      });
+      for (const row of keywordOlder ?? []) results.set(row.id, row);
+    } catch {
+      console.warn("[hazelnut-context] Older-history lookup unavailable.");
+    }
   }
 
   return [...results.values()];
@@ -1542,8 +1545,9 @@ router.post("/:characterId", asyncHandler(async (req, res) => {
   if (compactHazelnut) {
     const query = buildRecallQuery(relevant, sceneDirective);
     const terms = recallTerms(query);
+    const callbackCue = hasMemoryCallbackCue(latestUserText);
     let recalled: typeof relevant = [];
-    if (terms.length && memoryScope.summarizedThrough > 0 && relevant[0]) {
+    if (memoryScope.summarizedThrough > 0 && relevant[0]) {
       recalled = await fetchOlderHistoryRecall({
         characterId,
         userId,
@@ -1559,6 +1563,7 @@ router.post("/:characterId", asyncHandler(async (req, res) => {
       history: relevant,
       recalled,
       query,
+      callbackCue,
       systemTokens: estimateTokens(chatMessages[0].content + inputTurnGuard + tailNote + directorTailNote),
       minHistoryTokens: hazelnutMinHistoryTokens(),
       minRecentMessages: Math.min(relevant.length, summarizeTrigger),
@@ -1568,7 +1573,8 @@ router.post("/:characterId", asyncHandler(async (req, res) => {
   } else {
     const query = buildRecallQuery(relevant, sceneDirective);
     const terms = recallTerms(query);
-    const shouldRecall = terms.length > 0 && memoryScope.summarizedThrough > 0 && Boolean(relevant[0]);
+    const callbackCue = hasMemoryCallbackCue(latestUserText);
+    const shouldRecall = memoryScope.summarizedThrough > 0 && Boolean(relevant[0]);
     if (recentHistory.length < relevant.length || shouldRecall) {
       const recalled = shouldRecall
         ? await fetchOlderHistoryRecall({
@@ -1581,7 +1587,7 @@ router.post("/:characterId", asyncHandler(async (req, res) => {
           })
         : [];
       const systemTokens = estimateTokens(chatMessages[0].content + inputTurnGuard + tailNote + directorTailNote);
-      const selection = selectHazelnutContext({ history: relevant, recalled, query, systemTokens,
+      const selection = selectHazelnutContext({ history: relevant, recalled, query, callbackCue, systemTokens,
         targetTokens: systemTokens + Math.max(1800, recentWindow * 180) });
       chatMessages = [{ role: "system", content: chatMessages[0].content + selection.memory }, ...selection.messages];
     }

@@ -3,8 +3,11 @@ const assert = require('node:assert/strict');
 const {
   selectHazelnutContext,
   recallTerms,
+  expandRecallSearchTerms,
+  hasMemoryCallbackCue,
   hashedTokenCosine,
 } = require('../dist/lib/hazelnutContext');
+const { maxTokensForSummary } = require('../dist/lib/providers');
 const { openChatHarness, createMemoryStore } = require('./helpers/chatHarness.cjs');
 
 function t(offsetSeconds) {
@@ -191,4 +194,73 @@ test('compact chat route recalls older semantic matches scoped to the active con
       await harness.close();
     }
   });
+});
+
+test('expanded DB recall terms bridge stems and bilingual minor details, vague callbacks surface prior bridge context, and excerpt allowance holds rich minor details', () => {
+  // 1. Stem + bilingual expansion for DB keyword queries
+  const expandedClothes = expandRecallSearchTerms(['jackets', 'wearing']);
+  assert.ok(expandedClothes.includes('jacket'), 'plural stems to singular for DB LIKE');
+  assert.ok(expandedClothes.includes('wear'), 'gerund stems to root for DB LIKE');
+  assert.ok(expandedClothes.includes('clothes') || expandedClothes.includes('outfit'), 'clothing concept anchor expanded');
+
+  const expandedFood = expandRecallSearchTerms(['nashta']);
+  assert.ok(expandedFood.includes('food') || expandedFood.includes('eat'), 'Hinglish nashta expands to English food anchors');
+
+  // 2. Vague callback ("remember what happened earlier?") has no recallTerms,
+  // yet still surfaces recent older bridge messages when callbackCue is true.
+  assert.equal(hasMemoryCallbackCue('do you remember what happened earlier?'), true);
+  assert.equal(hasMemoryCallbackCue('yaad hai pehle kya hua tha?'), true);
+  assert.equal(hasMemoryCallbackCue('nice weather'), false);
+
+  const olderBridge = [
+    { id: 'oldA', role: 'user', content: 'I wore the silver watch my grandfather gave me.', createdAt: t(1) },
+    { id: 'oldB', role: 'assistant', content: 'She noticed the scratch on the watch face and laughed softly.', createdAt: t(2) },
+  ];
+  const recentTurns = [
+    { id: 'u1', role: 'user', content: 'hi', createdAt: t(10) },
+    { id: 'a1', role: 'assistant', content: 'hey', createdAt: t(11) },
+    { id: 'u2', role: 'user', content: 'ok', createdAt: t(12) },
+    { id: 'a2', role: 'assistant', content: 'yeah', createdAt: t(13) },
+    { id: 'u3', role: 'user', content: 'remember earlier?', createdAt: t(14) },
+  ];
+  const withCue = selectHazelnutContext({
+    history: recentTurns,
+    recalled: olderBridge,
+    query: '',
+    callbackCue: true,
+    systemTokens: 3500,
+    targetTokens: 2800,
+  });
+  assert.ok(withCue.diagnostics.excerpts >= 2, 'vague callbackCue bridges recent older messages');
+  assert.match(withCue.memory, /silver watch/);
+
+  // Without callbackCue, vague empty query still stays silent on unrelated scenery.
+  const withoutCue = selectHazelnutContext({
+    history: recentTurns,
+    recalled: olderBridge,
+    query: '',
+    callbackCue: false,
+    systemTokens: 3500,
+    targetTokens: 2800,
+  });
+  assert.equal(withoutCue.diagnostics.excerpts, 0);
+
+  // 3. Expanded 900-token excerpt reserve keeps 6+ minor-detail turns simultaneously.
+  const manyDetails = Array.from({ length: 7 }, (_, i) => ({
+    id: `det-${i}`,
+    role: 'user',
+    content: `Detail ${i}: at the blue bakery on Elm Street I bought fresh sourdough bread and told you secret code alpha-${i} to remember forever.`,
+    createdAt: t(1 + i),
+  }));
+  const richRecall = selectHazelnutContext({
+    history: recentTurns,
+    recalled: manyDetails,
+    query: 'bakery sourdough secret',
+    systemTokens: 4500,
+    targetTokens: 2800,
+  });
+  assert.ok(richRecall.diagnostics.excerpts >= 6, `expected >= 6 minor-detail excerpts, got ${richRecall.diagnostics.excerpts}`);
+
+  // 4. Choco Hazelnut summary budget upgraded to 960 tokens.
+  assert.equal(maxTokensForSummary(10), 960);
 });

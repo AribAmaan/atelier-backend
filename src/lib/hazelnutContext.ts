@@ -101,8 +101,13 @@ function stemToken(token: string): string {
 
 const CONCEPT_GROUPS: readonly (readonly string[])[] = [
   ["water", "paani", "pani", "पानी", "जल", "jal", "drink", "drinks", "pyaas", "pyas", "प्यास", "thirsty", "thirst"],
-  ["food", "eat", "eats", "eating", "ate", "khana", "khaana", "खाना", "meal", "meals", "dinner", "lunch", "breakfast", "bhookh", "bhook", "भूख", "hungry", "snack", "snacks", "bhojan", "भोजन"],
-  ["home", "house", "ghar", "घर", "apartment", "flat", "room", "kamra", "कमरा"],
+  ["food", "eat", "eats", "eating", "ate", "khana", "khaana", "khaya", "khayi", "खाना", "खाया", "meal", "meals", "dinner", "lunch", "breakfast", "nashta", "नाश्ता", "eggs", "toast", "bhookh", "bhook", "भूख", "hungry", "snack", "snacks", "bhojan", "भोजन"],
+  ["coffee", "tea", "chai", "चाय", "mug", "cup"],
+  ["wear", "wearing", "wore", "worn", "clothes", "outfit", "dress", "shirt", "top", "jacket", "coat", "jeans", "pants", "shorts", "skirt", "bra", "thong", "panties", "lingerie", "saree", "kurti", "kapde", "pehna", "pehni", "कपड़े"],
+  ["home", "house", "ghar", "घर", "apartment", "flat", "room", "kamra", "कमरा", "kitchen", "bedroom"],
+  ["gift", "present", "ring", "necklace", "bracelet", "photo", "picture", "letter", "note", "tohfa", "तस्वीर"],
+  ["phone", "call", "text", "message", "number", "फोन"],
+  ["car", "bike", "drive", "driving", "ride", "gaadi", "गाड़ी"],
   ["friend", "friends", "dost", "दोस्त", "dosti", "दोस्ती", "buddy", "pal"],
   ["love", "pyaar", "pyar", "प्यार", "प्रेम", "prem", "mohabbat", "मोहब्बत", "affection", "romance"],
   ["afraid", "scared", "fear", "fears", "darr", "dar", "डर", "frightened", "terrified"],
@@ -150,6 +155,43 @@ CONCEPT_GROUPS.forEach((group, index) => {
 });
 function conceptForToken(token: string): number | undefined {
   return CONCEPT_BY_TOKEN.get(token) ?? CONCEPT_BY_TOKEN.get(stemToken(token));
+}
+
+/**
+ * Expands raw recall terms with their morphological stems and compact
+ * English/Hinglish concept anchors so DB LIKE sweeps catch plurals/tenses
+ * ("jackets" -> "jacket", "wearing" -> "wear") and cross-lingual callbacks
+ * ("nashta" -> "breakfast"/"khana", "paani" -> "water") even 200+ turns back.
+ */
+export function expandRecallSearchTerms(terms: string[]): string[] {
+  const expanded: string[] = [];
+  const seen = new Set<string>();
+  const push = (w: string) => {
+    const clean = w.trim().toLocaleLowerCase();
+    if (clean.length < 3 || clean.length > 48 || seen.has(clean)) return;
+    seen.add(clean);
+    expanded.push(clean);
+  };
+  for (const term of terms) {
+    push(term);
+    const stemmed = stemToken(term.toLocaleLowerCase());
+    if (stemmed.length >= 3) push(stemmed);
+    const conceptIdx = conceptForToken(term.toLocaleLowerCase());
+    if (conceptIdx !== undefined) {
+      for (const synonym of CONCEPT_GROUPS[conceptIdx].slice(0, 6)) {
+        push(synonym);
+        if (expanded.length >= 18) break;
+      }
+    }
+    if (expanded.length >= 18) break;
+  }
+  return expanded.slice(0, 18);
+}
+
+const CALLBACK_CUE_RE = /\b(?:remember|recall|earlier|before|last\s+time|we\s+talked|you\s+said|i\s+told\s+you|what\s+happened|yaad\s+hai|pehle|pichli\s+baar)\b|याद\s+है|पहले/iu;
+
+export function hasMemoryCallbackCue(text: string): boolean {
+  return CALLBACK_CUE_RE.test(text || "");
 }
 
 const HASH_DIM = 1024;
@@ -279,6 +321,8 @@ export function hazelnutMinHistoryTokens(): number {
  * soft: long current input, persona, and explicit boundaries win over savings.
  * Older excerpts are attributed, chronological data; they never become new turns.
  */
+const EXCERPT_RESERVE_TOKENS = 900;
+
 export function selectHazelnutContext(options: {
   history: HistoryMessage[];
   recalled?: HistoryMessage[];
@@ -289,6 +333,8 @@ export function selectHazelnutContext(options: {
   minHistoryTokens?: number;
   /** Minimum number of recent verbatim messages to keep (never splitting a turn). */
   minRecentMessages?: number;
+  /** True when the user explicitly asks to recall an earlier moment with vague wording ("remember earlier?"). */
+  callbackCue?: boolean;
 }) {
   const { history, query } = options;
   const target = options.targetTokens ?? hazelnutInputBudget();
@@ -296,13 +342,17 @@ export function selectHazelnutContext(options: {
   let first = Math.max(0, turns.length - 3);
   let selected = turns.slice(first).flat();
   let used = cost(selected);
-  // A long persona can consume the soft target by itself. Keep a small recall
-  // allowance alongside the protected exchanges so boundaries/callbacks do not
-  // disappear precisely when grounding matters most. No irrelevant filler is
-  // selected; the overflow is reported below rather than hidden.
-  const available = Math.max(used + 450, target - options.systemTokens - 100, used + 450 + Math.max(0, options.minHistoryTokens ?? 0));
-  // Reserve some room for a callback rather than filling everything with recency.
-  const recentBudget = Math.max(used, available - 450);
+  // A long persona can consume the soft target by itself. Keep a generous recall
+  // allowance alongside the protected exchanges so boundaries, minor details, and
+  // callbacks do not disappear precisely when grounding matters most. No irrelevant
+  // filler is selected; the overflow is reported below rather than hidden.
+  const available = Math.max(
+    used + EXCERPT_RESERVE_TOKENS,
+    target - options.systemTokens - 100,
+    used + EXCERPT_RESERVE_TOKENS + Math.max(0, options.minHistoryTokens ?? 0)
+  );
+  // Reserve room for older callbacks without shrinking the recent verbatim window.
+  const recentBudget = Math.max(used, available - EXCERPT_RESERVE_TOKENS);
   while (first > 0 && used + cost(turns[first - 1]) <= recentBudget) {
     first--;
     used += cost(turns[first]);
@@ -322,6 +372,7 @@ export function selectHazelnutContext(options: {
   }
   const older = [...unique.values()].sort((a,b) =>
     (a.createdAt?.getTime() ?? 0) - (b.createdAt?.getTime() ?? 0) || a.id.localeCompare(b.id));
+  const vagueBridgeThreshold = options.callbackCue && terms.length === 0 ? Math.max(0, older.length - 4) : older.length;
   const candidates = older.flatMap((message, order) => {
     // Parse before excerpting so removing delimiters never turns a thought into speech.
     const segments = message.role === "user" ? splitRoleplayInput(message.content)
@@ -331,13 +382,16 @@ export function selectHazelnutContext(options: {
       // Keep each segment whole: qualifiers, negation and conditionals may
       // govern later sentences in spoken dialogue as well as narration.
       const parts = [segment.text];
+      const baseScore = relevance(segment.text, terms)
+        + (message.role === "user" && CONSTRAINT.test(segment.text) ? 9
+          : message.role === "assistant" && COMMITMENT.test(segment.text) ? 6 : 0)
+        + (order >= vagueBridgeThreshold ? 1 : 0);
       return parts.map(content => ({
         content: content.trim(), sourceId: message.id, role: message.role, kind: segment.kind, order, part: part++,
         delivery: message.role === "user" && segment.kind === "narration" ? "narrator_director" : undefined,
         authority: message.role === "user" && segment.kind === "narration" ? "canon_highest_priority" : undefined,
         character_knowledge: message.role === "user" && segment.kind === "narration" ? "only_if_perceptible_in_scene" : undefined,
-        score: relevance(content, terms) + (message.role === "user" && CONSTRAINT.test(content) ? 9 :
-          message.role === "assistant" && COMMITMENT.test(content) ? 6 : 0),
+        score: baseScore,
       }));
     }).filter(c => c.content);
   });
@@ -347,7 +401,7 @@ export function selectHazelnutContext(options: {
   const excerpts: typeof candidates = [];
   let excerptTokens = 0;
   const seen = new Set<string>();
-  const allowance = Math.max(450, available - used);
+  const allowance = Math.max(EXCERPT_RESERVE_TOKENS, available - used);
   for (const item of candidates) {
     const key = `${item.role}:${item.kind}:${item.content}`;
     if (seen.has(key) || item.score <= 0) continue;
@@ -358,7 +412,7 @@ export function selectHazelnutContext(options: {
       delivery: item.delivery, authority: item.authority, character_knowledge: item.character_knowledge, quote: item.content })) + 8;
     if (excerptTokens + tokens > allowance) continue;
     seen.add(key); excerpts.push(item); excerptTokens += tokens;
-    if (excerpts.length >= 10) break;
+    if (excerpts.length >= 12) break;
   }
   excerpts.sort((a,b) => a.order - b.order || a.part - b.part);
   // A database id (a UUID costs ~23 tokens) tells the model nothing. Its only job is grouping: pieces cut

@@ -1749,7 +1749,7 @@ export async function summarizeWithFallback(
  * other non-Latin summaries do not hit max_tokens and fail requireComplete. */
 export function maxTokensForSummary(intelligence: number, sampleText = ""): number {
   const base = intelligence >= 10 && hazelnutContextEnabled()
-    ? 640
+    ? 960
     : Math.round((intelligence >= 8.5 ? 400 : intelligence >= 6 ? 300 : 200) * 1.6);
   const scale = scriptTokenMultiplier(sampleText);
   if (scale <= 1) return base;
@@ -1759,14 +1759,14 @@ export function maxTokensForSummary(intelligence: number, sampleText = ""): numb
 function buildSummaryPrompt(explicitContext: boolean, intelligence: number): string {
   if (intelligence >= 10 && hazelnutContextEnabled()) {
     return "Update a compact continuity record from the existing record and the new historical excerpt. " +
-      "Use these headings: Facts; Boundaries; Scene; Relationship; Voice; Open threads. Aim for 220 words total. " +
-      "Keep names, preferences, boundaries, exact details, and who owes each unresolved promise or answer. " +
+      "Use these headings: Facts; Boundaries; Scene; Relationship; Voice; Open threads. Aim for 360–400 words total. " +
+      "Keep names, preferences, boundaries, concrete minor details (specific foods, outfits/clothing changes, physical marks, objects/gifts, places, side jokes, confessions), and who owes each unresolved promise or answer. " +
       "Keep valid prior facts; explicit corrections win. Relationship: preserve current feelings, their cause, and unresolved repair; an apology alone is not forgiveness. " +
       "Attribute who said or knows each fact; distinguish events from guesses, proposals, and quoted fiction. " +
       "Scene: last supported location, time of day, who is present, what each person holds or wears when stated, props or gestures the scene has established, and the unfinished action; later dialogue may advance it. " +
       "Voice: pet names, running jokes, and speech habits this chat has established for the character (not trivia from the character sheet). " +
-      "Drop repetition and resolved logistics before boundaries or open promises. Don't turn suggestions into events. " +
-      "Retain important facts concisely without inventing motives or mutual feelings. " +
+      "Drop repetitive filler and resolved logistics before minor concrete facts, boundaries, or open promises. Don't turn suggestions into events. " +
+      "Retain important and notable minor facts concisely without inventing motives or mutual feelings. " +
       (explicitContext
         ? "Include intimacy, sexual acts, and the direct vocabulary that matter for continuity; keep them factual and explicit. "
         : "") +
