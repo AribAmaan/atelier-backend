@@ -1,4 +1,5 @@
 import { streamOpenAICompatibleChat, completeOpenAICompatibleChat } from "./openaiCompatible";
+import { PREMIUM_ENGINE_ID } from "./engines";
 import type { GenParams } from "./index";
 
 /**
@@ -20,12 +21,21 @@ function getBaseUrl(): string {
   return raw.replace(/\/+$/, "");
 }
 
-function getModel(params?: GenParams): string {
+export function resolveOpenRouterModel(params?: GenParams): string {
   const premium = process.env.OPENROUTER_PREMIUM_MODEL?.trim();
   const base = process.env.OPENROUTER_MODEL?.trim() || "mistralai/mistral-small-3.2-24b-instruct";
-  // Use the premium RP model when requested via Choco Hazelnut's higher ceiling/intelligence.
-  if (premium && (params?.maxWords ?? 0) >= 100) return premium;
+  // Route strictly by resolved engine tier, never by user-picked reply length.
+  if (premium && params?.engineId === PREMIUM_ENGINE_ID) return premium;
   return base;
+}
+
+function openRouterHeaders(baseUrl: string): Record<string, string> | undefined {
+  if (!/openrouter\.ai/i.test(baseUrl)) return undefined;
+  const referer = (process.env.FRONTEND_URL || "https://atelier.app").split(",")[0].trim();
+  return {
+    "HTTP-Referer": referer,
+    "X-Title": "Atelier",
+  };
 }
 
 export function isOpenRouterConfigured(): boolean {
@@ -57,17 +67,19 @@ export async function streamOpenRouterChat(
   clientSignal?: AbortSignal,
   params?: GenParams
 ): Promise<string> {
+  const baseUrl = getBaseUrl();
   return streamOpenAICompatibleChat(
-    getBaseUrl(),
+    baseUrl,
     apiKey,
-    getModel(params),
+    resolveOpenRouterModel(params),
     messages,
     onToken,
     timeoutMs,
     clientSignal,
     genParamsExtraBody(params),
     params?.maxTokens ?? 1024,
-    params?.onFinish
+    params?.onFinish,
+    openRouterHeaders(baseUrl)
   );
 }
 
@@ -77,14 +89,16 @@ export async function completeOpenRouterChat(
   timeoutMs: number,
   params?: GenParams
 ): Promise<string> {
+  const baseUrl = getBaseUrl();
   return completeOpenAICompatibleChat(
-    getBaseUrl(),
+    baseUrl,
     apiKey,
-    getModel(params),
+    resolveOpenRouterModel(params),
     messages,
     timeoutMs,
     genParamsExtraBody(params),
     params?.maxTokens ?? 1024,
-    params?.requireComplete
+    params?.requireComplete,
+    openRouterHeaders(baseUrl)
   );
 }

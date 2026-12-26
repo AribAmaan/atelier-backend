@@ -829,7 +829,29 @@ router.delete("/personas/:personaId", asyncHandler(async (req, res) => {
   if (!existing || existing.userId !== userId) {
     return res.status(404).json({ error: "Persona not found." });
   }
-  await delegate.delete({ where: { id: existing.id } });
+  await prisma.$transaction(async tx => {
+    const personas = (tx as any).userPersona;
+    await personas.delete({ where: { id: existing.id } });
+    // If the deleted persona was default, promote the next saved persona (if any)
+    // so the user's account-level persona stays in sync.
+    if (existing.isDefault && typeof personas.findFirst === "function") {
+      const next = await personas.findFirst({ where: { userId }, orderBy: { updatedAt: "desc" } });
+      if (next && typeof personas.update === "function") {
+        await personas.update({ where: { id: next.id }, data: { isDefault: true } });
+        if (typeof tx.user?.update === "function") {
+          await tx.user.update({
+            where: { id: userId },
+            data: {
+              personaName: next.name,
+              personaGender: next.gender ?? null,
+              personaPronouns: next.pronouns ?? null,
+              personaDetails: next.details || null,
+            },
+          });
+        }
+      }
+    }
+  });
   return res.json({ ok: true, deletedId: existing.id });
 }));
 

@@ -196,7 +196,8 @@ export async function streamOpenAICompatibleChat(
   clientSignal?: AbortSignal,
   extraBody?: Record<string, unknown>,
   maxTokens: number = 1024,
-  onFinish?: (reason: string) => void
+  onFinish?: (reason: string) => void,
+  extraHeaders?: Record<string, string>
 ): Promise<string> {
   const controller = new AbortController();
   let firstTokenReceived = false;
@@ -227,6 +228,7 @@ export async function streamOpenAICompatibleChat(
         headers: {
           "Content-Type": "application/json",
           Authorization: `Bearer ${apiKey}`,
+          ...extraHeaders,
         },
         body: JSON.stringify({
           model,
@@ -372,7 +374,8 @@ export async function completeOpenAICompatibleChat(
   timeoutMs: number,
   extraBody?: Record<string, unknown>,
   maxTokens: number = 1024,
-  requireComplete = false
+  requireComplete = false,
+  extraHeaders?: Record<string, string>
 ): Promise<string> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -386,6 +389,7 @@ export async function completeOpenAICompatibleChat(
         headers: {
           "Content-Type": "application/json",
           Authorization: `Bearer ${apiKey}`,
+          ...extraHeaders,
         },
         body: JSON.stringify({ model, messages: outgoing, stream: false, max_tokens: maxTokens, ...extraBody }),
         signal: controller.signal,

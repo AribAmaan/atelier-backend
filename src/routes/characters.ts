@@ -13,11 +13,17 @@ const router = Router();
 
 
 const MAX_FIELD_LENGTH = 1200;
+const MAX_BACKSTORY_LENGTH = 4000;
 const MAX_IMPORT_BATCH = 50;
 
 function clean(value: unknown, fallback = "") {
   if (typeof value !== "string") return fallback;
   return value.trim().slice(0, MAX_FIELD_LENGTH);
+}
+
+function cleanLongText(value: unknown, fallback = "") {
+  if (typeof value !== "string") return fallback;
+  return value.trim().slice(0, MAX_BACKSTORY_LENGTH);
 }
 
 type CharacterInput = {
@@ -201,9 +207,9 @@ function parseCharacterInput(body: unknown): { data?: CharacterInput; error?: st
   const raw = body as Record<string, unknown>;
   const name = clean(raw.name).slice(0, 191);
   const tagline = clean(raw.tagline).slice(0, 191);
-  const personality = clean(raw.personality);
-  const backstory = clean(raw.backstory);
-  const greeting = clean(raw.greeting);
+  const personality = cleanLongText(raw.personality);
+  const backstory = cleanLongText(raw.backstory);
+  const greeting = cleanLongText(raw.greeting);
   const avatarEmoji = clean(raw.avatarEmoji, "🌸").slice(0, 8) || "🌸";
   const accentColor = /^#[0-9a-fA-F]{6}$/.test(String(raw.accentColor ?? ""))
     ? String(raw.accentColor)
@@ -483,14 +489,19 @@ router.get("/discover", asyncHandler(async (req, res) => {
     ? { isExplicit: true }
     : { isExplicit: false };
 
+  const sort = typeof req.query.sort === "string" ? req.query.sort.trim().toLowerCase() : "";
+  const dbOrderBy: any[] = sort === "popular"
+    ? [{ likeCount: "desc" }, { chatCount: "desc" }, { createdAt: "desc" }, { id: "desc" }]
+    : [{ createdAt: "desc" }, { id: "desc" }];
+
   const characters = await prisma.character.findMany({
     where: {
       isPublic: true,
       isHidden: false,
       ...explicitFilter,
     },
-    orderBy: [{ createdAt: "desc" }, { id: "desc" }],
-    take: 60,
+    orderBy: dbOrderBy,
+    take: 100,
     // IMPORTANT: Discover is a cross-user/public surface. Never return a
     // full Character row here: it contains conversation memory, private
     // roleplay notes, and moderation/internal state. Keep this projection
@@ -611,7 +622,6 @@ router.get("/discover", asyncHandler(async (req, res) => {
     });
   });
 
-  const sort = typeof req.query.sort === "string" ? req.query.sort.trim().toLowerCase() : "";
   if (sort === "trending") {
     withStats.sort((a, b) => b.trendScore - a.trendScore);
   } else if (sort === "popular") {
@@ -657,6 +667,7 @@ router.get("/:id", asyncHandler(async (req, res) => {
       personality: true,
       backstory: true,
       greeting: true,
+      alternateGreetings: true,
       avatarPrompt: true,
       scenePromptTemplate: true,
       examples: true,
@@ -664,6 +675,8 @@ router.get("/:id", asyncHandler(async (req, res) => {
       isExplicit: true,
       isPublic: true,
       isHidden: true,
+      likeCount: true,
+      chatCount: true,
       voiceId: true,
       remixOfId: true,
       createdAt: true,
@@ -674,10 +687,25 @@ router.get("/:id", asyncHandler(async (req, res) => {
   if (!publicChar || !publicChar.isPublic || publicChar.isHidden) {
     return res.status(404).json({ error: "Character not found." });
   }
+  let likedByMe = false;
+  const likeDelegate = (prisma as any).characterLike;
+  if (likeDelegate && typeof likeDelegate.findUnique === "function") {
+    try {
+      const existingLike = await likeDelegate.findUnique({
+        where: { characterId_userId: { characterId: publicChar.id, userId } },
+      });
+      likedByMe = Boolean(existingLike);
+    } catch {
+      // Non-fatal on partial test doubles.
+    }
+  }
   const { _count, isHidden: _ignoredHidden, ...rest } = publicChar;
   return res.json({
     character: withVoiceAlias({
       ...rest,
+      likeCount: typeof (publicChar as any).likeCount === "number" ? (publicChar as any).likeCount : 0,
+      chatCount: typeof (publicChar as any).chatCount === "number" ? (publicChar as any).chatCount : 0,
+      likedByMe,
       remixCount: _count?.remixes ?? 0,
     }),
   });
@@ -693,9 +721,9 @@ router.put("/:id", asyncHandler(async (req, res) => {
   const body = req.body ?? {};
   const name = clean(body.name, existing.name).slice(0, 191);
   const tagline = clean(body.tagline, existing.tagline).slice(0, 191);
-  const personality = clean(body.personality, existing.personality);
-  const backstory = clean(body.backstory, existing.backstory);
-  const greeting = clean(body.greeting, existing.greeting);
+  const personality = cleanLongText(body.personality, existing.personality);
+  const backstory = cleanLongText(body.backstory, existing.backstory);
+  const greeting = cleanLongText(body.greeting, existing.greeting);
   const avatarEmoji = clean(body.avatarEmoji, existing.avatarEmoji).slice(0, 8) || existing.avatarEmoji;
   const accentColor = /^#[0-9a-fA-F]{6}$/.test(body.accentColor) ? body.accentColor : existing.accentColor;
   const isExplicit = typeof body.isExplicit === "boolean" ? body.isExplicit : existing.isExplicit;
@@ -843,7 +871,12 @@ router.post("/:id/like", asyncHandler(async (req, res) => {
       await tx.character.update({ where: { id: target.id }, data: { likeCount: count } });
       return { liked: false, likeCount: count };
     }
-    await likes.create({ data: { characterId: target.id, userId } });
+    try {
+      await likes.create({ data: { characterId: target.id, userId } });
+    } catch (err: any) {
+      // Handle rapid concurrent double-click race gracefully.
+      if (err?.code !== "P2002") throw err;
+    }
     const count = typeof likes.count === "function"
       ? await likes.count({ where: { characterId: target.id } })
       : ((target as any).likeCount ?? 0) + 1;

@@ -48,7 +48,7 @@ const POLLINATIONS_LIMIT_RE = /FREE_LIMIT|SERVICE_UNAVAILABLE|API error (?:402|5
 // Don't start another provider (or Pollinations retry) with less time than this left.
 const MIN_ATTEMPT_MS = 5_000;
 
-function isStorageUploadError(err: unknown): boolean {
+export function isStorageUploadError(err: unknown): boolean {
   const code = String((err as any)?.Code ?? (err as any)?.name ?? "");
   const msg = err instanceof Error ? err.message : String(err);
   return (
@@ -269,7 +269,12 @@ export function buildSceneImagePrompt(
   if (character.scenePromptTemplate?.trim()) {
     parts.push(character.scenePromptTemplate.trim().slice(0, 600));
   }
-  const activeBeat = (opts.customPrompt?.trim() || sceneContext || "").replace(/\s+/g, " ").trim().slice(0, 500);
+  const activeBeat = (opts.customPrompt?.trim() || sceneContext || "")
+    .replace(/\*+/g, "")
+    .replace(/["\u201c\u201d]+/g, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 500);
   if (activeBeat) {
     parts.push(`Current moment: ${activeBeat}`);
   }

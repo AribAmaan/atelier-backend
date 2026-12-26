@@ -73,6 +73,9 @@ export type RoleplayPromptOptions = {
  * (summarization, character drafting), so those keep using each provider's
  * own default temperature. */
 export type GenParams = {
+  /** Resolved roleplay engine id (e.g. "strawberry" | "choco_hazelnut") so
+   * multi-tier adapters route models by engine rather than word ceiling. */
+  engineId?: string;
   temperature?: number;
   topP?: number;
   /** Hard ceiling on generated tokens for this request, scaled by engine

@@ -35,13 +35,14 @@ import { isMatureSceneActive } from "../lib/providers/matureScene";
 import { synthesizeCharacterSpeech, SpeechInputError, SpeechUnavailableError, SpeechSynthesisError } from "../lib/providers/tts";
 import {
   selectActiveLoreEntries,
+  parseLoreKeywords,
   MAX_LORE_ENTRIES_PER_CHARACTER,
   MAX_LORE_TITLE_LENGTH,
   MAX_LORE_KEYWORDS_LENGTH,
   MAX_LORE_CONTENT_LENGTH,
   type LoreEntryRecord,
 } from "../lib/lorebook";
-import { buildSceneImagePrompt, processImageGen } from "./avatar";
+import { buildSceneImagePrompt, isStorageUploadError, processImageGen } from "./avatar";
 import { finalizeGeneratedImage } from "../lib/finalizeImage";
 import { uploadSceneBuffer } from "../lib/b2";
 import { userFacingError } from "../lib/userFacingErrors";
@@ -1388,10 +1389,28 @@ router.post("/:characterId", asyncHandler(async (req, res) => {
       : `d${Math.round(minutesSinceLastMessage / (60 * 24))}`;
   const activeLoreEntries = selectActiveLoreEntries(allLoreEntries, relevant, sceneDirective);
   const loreCacheKey = activeLoreEntries.map(e => `${e.id}:${e.title}:${e.content}`).join("\u0001");
-  const promptCharacter = { ...character, memorySummary: memoryScope.memorySummary };
+  // If the user swiped to an alternate opening greeting on Turn 0, honor that
+  // exact authored greeting in the prompt so reply #1 stays 100% consistent.
+  let effectiveGreeting = character.greeting;
+  if (typeof body.activeGreeting === "string" && body.activeGreeting.trim() && relevant.length <= 1) {
+    const requested = body.activeGreeting.trim();
+    const allowedGreetings = [character.greeting];
+    if (typeof (character as any).alternateGreetings === "string" && (character as any).alternateGreetings.trim()) {
+      try {
+        const parsed = JSON.parse((character as any).alternateGreetings);
+        if (Array.isArray(parsed)) {
+          for (const g of parsed) {
+            if (typeof g === "string" && g.trim()) allowedGreetings.push(g.trim());
+          }
+        }
+      } catch { /* ignore malformed alternateGreetings */ }
+    }
+    if (allowedGreetings.includes(requested)) effectiveGreeting = requested;
+  }
+  const promptCharacter = { ...character, greeting: effectiveGreeting, memorySummary: memoryScope.memorySummary };
   const promptCacheKey = createHash("sha256").update(JSON.stringify([
     compactHazelnut ? "compact-v15-persona-pins-lore" : "standard-v14-persona-pins-lore", characterId, character.name,
-    character.personality, character.backstory, character.roleplayNotes, character.tagline, character.greeting,
+    character.personality, character.backstory, character.roleplayNotes, character.tagline, effectiveGreeting,
     memoryScope.memorySummary ?? "", character.examples ?? "", engine?.id ?? "none", explicitMode,
     spiceLevel, roleplayStyle, voiceNotes, matureSceneActive, timeGapBucket,
     personaCacheKey(userPersona), pinnedMemories.join("\u0001"), loreCacheKey,
@@ -1449,6 +1468,7 @@ router.post("/:characterId", asyncHandler(async (req, res) => {
     characterName: character.name,
     replyLength,
   });
+  genParams.engineId = engine?.id;
   genParams.maxTokens = replyPlan.maxTokens;
   genParams.continuationMaxTokens = replyPlan.continuationMaxTokens;
   genParams.preserveStreamedLength = replyPlan.preserveStreamedLength;
@@ -1865,6 +1885,9 @@ router.post("/:characterId/conversations/:conversationId/fork", asyncHandler(asy
   }
   const source = await getConversationForUser(characterId, userId, conversationId);
   if (!source) return res.status(404).json({ error: "Conversation not found." });
+  if (conversationThreadBusy(characterId, source.id)) {
+    return res.status(409).json({ error: "Wait for the active reply or memory update to finish before branching." });
+  }
   const delegate = conversationDelegate();
   if (!delegate || typeof delegate.create !== "function") {
     return res.status(503).json({ error: "Stories aren't available right now." });
@@ -1892,7 +1915,22 @@ router.post("/:characterId/conversations/:conversationId/fork", asyncHandler(asy
   // Preserve summary only if every summarized turn is still inside the forked prefix.
   const keepSummary = source.summarizedThrough > 0 && source.summarizedThrough <= prefixMessages.length;
 
-  const forked = await prisma.$transaction(async tx => {
+  // Determine which index in prefixMessages corresponds to the source's "forget memory"
+  // cutoff so we can remap recallAfterCreatedAt/recallAfterId to the newly cloned row.
+  let recallAnchorIndex = -1;
+  if (source.recallAfterCreatedAt) {
+    const cutoffMs = new Date(source.recallAfterCreatedAt).getTime();
+    const cutoffId = source.recallAfterId ?? "";
+    for (let i = 0; i < prefixMessages.length; i++) {
+      const m = prefixMessages[i];
+      const t = new Date(m.createdAt).getTime();
+      if (t < cutoffMs || (t === cutoffMs && cutoffId && m.id <= cutoffId)) {
+        recallAnchorIndex = i;
+      }
+    }
+  }
+
+  const runForkTx = async (tx: Prisma.TransactionClient) => {
     const conv = (tx as any).conversation;
     const created = await conv.create({
       data: {
@@ -1901,8 +1939,8 @@ router.post("/:characterId/conversations/:conversationId/fork", asyncHandler(asy
         title: branchTitle,
         memorySummary: keepSummary ? source.memorySummary : "",
         summarizedThrough: keepSummary ? source.summarizedThrough : 0,
-        recallAfterCreatedAt: source.recallAfterCreatedAt ?? null,
-        recallAfterId: source.recallAfterId ?? "",
+        recallAfterCreatedAt: null,
+        recallAfterId: "",
         explicitEverUsed: Boolean(source.explicitEverUsed),
         ...(source.personaId ? { personaId: source.personaId } : {}),
         createdAt: now,
@@ -1925,6 +1963,20 @@ router.post("/:characterId/conversations/:conversationId/fork", asyncHandler(asy
         },
       });
       clonedMessages.push(msg);
+    }
+    // Remap the forget-memory cutoff onto the cloned message's exact timestamp + id.
+    let finalConversation = created;
+    if (recallAnchorIndex >= 0 && clonedMessages[recallAnchorIndex]) {
+      const anchorMsg = clonedMessages[recallAnchorIndex];
+      const remapped = {
+        recallAfterCreatedAt: anchorMsg.createdAt,
+        recallAfterId: anchorMsg.id,
+      };
+      if (typeof conv.update === "function") {
+        finalConversation = (await conv.update({ where: { id: created.id }, data: remapped })) ?? { ...created, ...remapped };
+      } else {
+        finalConversation = { ...created, ...remapped };
+      }
     }
     const pins = (tx as any).pinnedMemory;
     if (pins && typeof pins.findMany === "function" && typeof pins.create === "function") {
@@ -1964,8 +2016,12 @@ router.post("/:characterId/conversations/:conversationId/fork", asyncHandler(asy
         }
       }
     }
-    return { conversation: created, messages: clonedMessages };
-  });
+    return { conversation: finalConversation, messages: clonedMessages };
+  };
+
+  const forked = typeof (prisma as any).$executeRaw === "function"
+    ? await (prisma as any).$transaction(runForkTx, { timeout: 25_000 })
+    : await prisma.$transaction(runForkTx);
 
   const conversations = await listConversations(characterId, userId);
   return res.status(201).json({
@@ -2000,6 +2056,10 @@ router.delete("/:characterId/conversations/:conversationId", asyncHandler(async 
       const pins = (tx as any).pinnedMemory;
       if (pins && typeof pins.deleteMany === "function") {
         await pins.deleteMany({ where: { characterId, userId, conversationId: conversation.id } });
+      }
+      const lore = (tx as any).loreEntry;
+      if (lore && typeof lore.deleteMany === "function") {
+        await lore.deleteMany({ where: { characterId, userId, conversationId: conversation.id } });
       }
       const conv = (tx as any).conversation;
       if (conv && typeof conv.delete === "function") {
@@ -2593,9 +2653,16 @@ router.get("/:characterId/lore", asyncHandler(async (req, res) => {
   if (!character || character.ownerId !== userId) {
     return res.status(404).json({ error: "Character not found." });
   }
-  const conversationId = typeof req.query.conversationId === "string" && req.query.conversationId.trim()
+  const rawConversationId = typeof req.query.conversationId === "string" && req.query.conversationId.trim()
     ? req.query.conversationId.trim()
     : null;
+  let conversationId: string | null = null;
+  if (rawConversationId) {
+    if (!conversationDelegate()) return res.status(404).json({ error: "Conversation not found." });
+    const conv = await getConversationForUser(characterId, userId, rawConversationId);
+    if (!conv) return res.status(404).json({ error: "Conversation not found." });
+    conversationId = conv.id;
+  }
   const entries = await listLoreEntries(characterId, userId, conversationId);
   return res.json({ entries });
 }));
@@ -2623,6 +2690,9 @@ router.post("/:characterId/lore", asyncHandler(async (req, res) => {
     : typeof body.keywords === "string" ? body.keywords : ""
   ).trim().slice(0, MAX_LORE_KEYWORDS_LENGTH);
   const alwaysActive = body.alwaysActive === true;
+  if (!alwaysActive && parseLoreKeywords(keywords).length === 0) {
+    return res.status(400).json({ error: "Add at least one trigger keyword (2+ chars), or enable Always Active." });
+  }
   const enabled = body.enabled !== false;
   const priority = typeof body.priority === "number" && Number.isFinite(body.priority)
     ? Math.max(0, Math.min(100, Math.round(body.priority)))
@@ -2686,6 +2756,11 @@ const updateLoreHandler = asyncHandler(async (req, res) => {
   if (body.alwaysActive !== undefined) data.alwaysActive = body.alwaysActive === true;
   if (body.priority !== undefined && typeof body.priority === "number" && Number.isFinite(body.priority)) {
     data.priority = Math.max(0, Math.min(100, Math.round(body.priority)));
+  }
+  const nextAlwaysActive = data.alwaysActive !== undefined ? Boolean(data.alwaysActive) : Boolean(existing.alwaysActive);
+  const nextKeywords = data.keywords !== undefined ? String(data.keywords) : String(existing.keywords ?? "");
+  if (!nextAlwaysActive && parseLoreKeywords(nextKeywords).length === 0) {
+    return res.status(400).json({ error: "Add at least one trigger keyword (2+ chars), or enable Always Active." });
   }
   const updated = await delegate.update({ where: { id: existing.id }, data });
   return res.json({ entry: normalizeLoreRow(updated) });
@@ -2766,6 +2841,11 @@ router.post("/:characterId/scene-image", asyncHandler(async (req, res) => {
     return res.json({ imageUrl, provider, mode, prompt });
   } catch (err) {
     console.error("[chat] scene-image failed:", err);
+    if (isStorageUploadError(err)) {
+      return res.status(503).json({
+        error: "Image storage isn't configured properly on the server (check Backblaze B2 credentials).",
+      });
+    }
     return res.status(502).json({ error: "Couldn't visualize that scene right now. Please try again in a moment." });
   }
 }));
